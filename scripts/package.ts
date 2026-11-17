@@ -58,7 +58,7 @@ import {
   relative,
   sep,
 } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import type { HarnessManifest } from "./manifest-types.ts";
 import {
@@ -1845,7 +1845,17 @@ function renameRulesInCompiledData(treeRoot: string, harnessDir: string, rulesRe
   }
 }
 
+const manifestCache = new Map<string, HarnessManifest>();
+for (const harnessName of discoverHarnessNames()) {
+  const mod = (await import(
+    pathToFileURL(join(HARNESS_ROOT, harnessName, "manifest.ts")).href
+  )) as { default: HarnessManifest };
+  manifestCache.set(harnessName, mod.default);
+}
+
 function loadManifest(name: string): HarnessManifest {
+  const cached = manifestCache.get(name);
+  if (cached) return cached;
   const mod = require(join(HARNESS_ROOT, name, "manifest.ts")) as { default: HarnessManifest };
   return mod.default;
 }
