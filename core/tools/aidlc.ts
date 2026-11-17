@@ -35,6 +35,7 @@ import {
   aidlcInvocation,
   discoverProjectHarnesses,
   enclosingProjectDir,
+  isAidlcProjectFolder,
   isCompiledExecutable,
   kiroTreeLayout,
   packagedDistributionRoot,
@@ -4098,16 +4099,41 @@ function renderPublicGrammarFailure(
 // the host names, hooks, the statusline and adapters (the host runs them for
 // its own project), a dispatcher whose own path names its project (the copy
 // channel), and a workspace that holds AI-DLC's own machine folders.
+// 宿主机运行 adapter 时可能将 cwd 设在项目内置的 harness 目录（例如 Antigravity 的 .agent）
+function adapterParentProjectDir(argv: readonly string[], cwd: string): string | null {
+  const clean = withoutProjectDirFlag(argv);
+  if (clean[0] !== "engine" || clean[1] !== "adapter") return null;
+  const harness = clean[2];
+  if (!harness || !isAdapterHarness(harness)) return null;
+  const leaf = ADAPTER_HARNESS_LEAF[harness];
+  const resolved = resolve(cwd);
+  if (isAidlcProjectFolder(resolved)) return null;
+  let candidate: string | null = null;
+  if (basename(resolved) === leaf) {
+    candidate = dirname(resolved);
+  } else if (basename(resolved) === "hooks" && basename(dirname(resolved)) === leaf) {
+    candidate = dirname(dirname(resolved));
+  }
+  if (!candidate || candidate === resolved) return null;
+  try {
+    return isAidlcProjectFolder(candidate) ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
 async function pinEnclosingProject(route: Route, argv: readonly string[]): Promise<void> {
   if (route.projectRequirement !== "required") return;
-  if (route.routeOnly === "hook" || route.routeOnly === "statusline" || route.routeOnly === "adapter") return;
+  if (route.routeOnly === "hook" || route.routeOnly === "statusline") return;
   if (projectDirFlag(argv.slice(0, ourFlagLimit([...argv]))).value) return;
   if (
     process.env.AIDLC_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR || process.env.KIRO_PROJECT_DIR ||
     process.env.AIDLC_RUNTIME_PROJECT_DIR
   ) return;
   if (moduleProjectDir() !== null) return;
-  const enclosing = enclosingProjectDir(process.cwd());
+  const enclosing = route.routeOnly === "adapter"
+    ? adapterParentProjectDir(argv, process.cwd())
+    : enclosingProjectDir(process.cwd());
   if (enclosing === null) return;
   const { projectPathOverlapsMachineRoots } = await import("./aidlc-install-paths.ts");
   if (projectPathOverlapsMachineRoots(enclosing)) return;

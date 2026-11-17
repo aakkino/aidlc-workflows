@@ -17,7 +17,7 @@
 //   - PostToolUse   -> `runtime-compile`   (aidlc-rebuild-stage-graph.ts)
 //   - Stop          -> `stop`              (aidlc-continue-workflow.ts)
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -38,23 +38,51 @@ function asString(v: unknown): string | undefined {
   return typeof v === "string" && v.length > 0 ? v : undefined;
 }
 
+function isProjectMarkerPresent(dir: string): boolean {
+  return (
+    existsSync(join(dir, ".agent", "tools", "data", "aidlc-stamp.json")) ||
+    existsSync(join(dir, "aidlc")) ||
+    existsSync(join(dir, ".git"))
+  );
+}
+
+// 若宿主机传入的 cwd 落在 .agent 或 .agent/hooks 内，回退到项目根目录
+function normalizeAntigravityProjectDir(dir: string): string {
+  const resolved = resolve(dir);
+  if (isProjectMarkerPresent(resolved)) return resolved;
+  let candidate: string | null = null;
+  if (basename(resolved) === ".agent") {
+    candidate = dirname(resolved);
+  } else if (basename(resolved) === "hooks" && basename(dirname(resolved)) === ".agent") {
+    candidate = dirname(dirname(resolved));
+  }
+  if (candidate && candidate !== resolved && isProjectMarkerPresent(candidate)) {
+    return candidate;
+  }
+  return resolved;
+}
+
 export function resolveCwd(event: JsonObject): string {
+  const fallbackBase =
+    process.env.AIDLC_PROJECT_DIR ??
+    process.env.CLAUDE_PROJECT_DIR ??
+    DEFAULT_PROJECT_DIR;
+  const resolvedBase = isAbsolute(fallbackBase)
+    ? fallbackBase
+    : resolve(DEFAULT_PROJECT_DIR, fallbackBase);
   const direct = asString(event.cwd);
-  if (direct && isAbsolute(direct)) return direct;
+  if (direct && isAbsolute(direct)) return normalizeAntigravityProjectDir(direct);
   const roots = event.workspacePaths ?? event.workspace_roots;
   if (Array.isArray(roots)) {
     for (const r of roots) {
       if (typeof r === "string" && r.length > 0) {
-        return isAbsolute(r) ? r : resolve(DEFAULT_PROJECT_DIR, r);
+        const candidate = isAbsolute(r) ? r : resolve(resolvedBase, r);
+        return normalizeAntigravityProjectDir(candidate);
       }
     }
   }
-  if (direct) return resolve(DEFAULT_PROJECT_DIR, direct);
-  const envDir =
-    process.env.AIDLC_PROJECT_DIR ??
-    process.env.CLAUDE_PROJECT_DIR ??
-    DEFAULT_PROJECT_DIR;
-  return isAbsolute(envDir) ? envDir : resolve(DEFAULT_PROJECT_DIR, envDir);
+  if (direct) return normalizeAntigravityProjectDir(resolve(resolvedBase, direct));
+  return normalizeAntigravityProjectDir(resolvedBase);
 }
 
 export function resolveSessionId(event: JsonObject): string | undefined {
