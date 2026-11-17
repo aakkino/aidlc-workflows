@@ -125,7 +125,7 @@ const manifest: HarnessManifest = {
     },
   ],
 
-  plugin: { manifestDir: ".agent-plugin", kind: "store" },
+  plugin: { manifestDir: ".antigravity-plugin", kind: "store" },
 };
 
 export default manifest;
