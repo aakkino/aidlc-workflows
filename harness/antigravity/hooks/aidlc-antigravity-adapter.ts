@@ -17,7 +17,8 @@
 //   - PostToolUse   -> `runtime-compile`   (aidlc-rebuild-stage-graph.ts)
 //   - Stop          -> `stop`              (aidlc-continue-workflow.ts)
 
-import { existsSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -208,8 +209,8 @@ export function buildClaudeInput(
 ): JsonObject {
   const cwd = resolveCwd(event);
   const sessionId = resolveSessionId(event);
-  const transcriptPath =
-    asString(event.transcriptPath) ?? asString(event.transcript_path);
+  const stopHookActive =
+    event.stop_hook_active === true || event.continuationActive === true;
   const toolCall = asObject(event.toolCall);
   const rawToolName =
     asString(toolCall.name) ?? asString(event.tool_name);
@@ -219,11 +220,14 @@ export function buildClaudeInput(
     : asObject(event.tool_input);
   const toolInput = normalizeToolInput(canonicalTool, rawToolArgs);
 
+  // 注意：不将 Antigravity 专有格式的 transcriptPath 透传为 Claude 协议的
+  // transcript_path，避免核心 Stop / HumanTurn 钩子将其误按 Claude transcript
+  // 格式解析，从而跳过 turnMarkersShowConversational 回退或误判 turnOrigin。
   return {
     hook_event_name: hookEventName,
     cwd,
     ...(sessionId ? { session_id: sessionId } : {}),
-    ...(transcriptPath ? { transcript_path: transcriptPath } : {}),
+    ...(hookEventName === "Stop" ? { stop_hook_active: stopHookActive } : {}),
     ...(canonicalTool ? { tool_name: canonicalTool, tool_input: toolInput } : {}),
     ...(event.toolResult !== undefined
       ? { tool_response: event.toolResult }
@@ -231,6 +235,254 @@ export function buildClaudeInput(
       ? { tool_response: event.tool_output }
       : {}),
   };
+}
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf-8").digest("hex");
+}
+
+// 剥离 Antigravity 外层 <USER_REQUEST> 与 T3 Code 宿主壳子
+// （<t3_code_instructions>、<runtime_info>、<workspace_folders> 等），
+// 仅保留真实用户输入文本；普通无壳子输入保持原样。
+export function extractUserPromptText(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+
+  const outerMatch = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(trimmed);
+  const hadOuterEnvelope = outerMatch !== null;
+  const body = outerMatch ? outerMatch[1] : trimmed;
+
+  const hasHostWrapper =
+    hadOuterEnvelope ||
+    /<(?:t3_code_instructions|runtime_info|workspace_folders)\b/i.test(body);
+
+  // 先剔除 <t3_code_instructions>...</t3_code_instructions> 块，避免说明文案中出现示例标签干扰匹配
+  const withoutT3Instructions = hasHostWrapper
+    ? body.replace(/<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>/gi, "")
+    : body;
+
+  const isStandaloneUserRequest =
+    /^<user_request>[\s\S]*<\/user_request>$/i.test(withoutT3Instructions.trim());
+
+  if (hasHostWrapper || isStandaloneUserRequest) {
+    const innerMatches = [
+      ...withoutT3Instructions.matchAll(/<user_request>\s*([\s\S]*?)\s*<\/user_request>/gi),
+    ];
+    if (innerMatches.length > 0) {
+      return (innerMatches[innerMatches.length - 1]?.[1] ?? "").trim();
+    }
+  }
+
+  if (hasHostWrapper) {
+    return withoutT3Instructions
+      .replace(/<runtime_info>[\s\S]*?<\/runtime_info>/gi, "")
+      .replace(/<workspace_folders>[\s\S]*?<\/workspace_folders>/gi, "")
+      .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "")
+      .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, "")
+      .trim();
+  }
+
+  return trimmed;
+}
+
+export interface TranscriptUserInput {
+  prompt: string;
+  turnKey: string;
+  lineIndex: number;
+  stepIndex: number | null;
+}
+
+function readFullTranscriptContent(
+  transcriptPath: string,
+  lineIndex: number,
+  expectedStepIndex: number | null,
+): string | null {
+  try {
+    const base = basename(transcriptPath);
+    if (base !== "transcript.jsonl") return null;
+    const fullPath = join(dirname(transcriptPath), "transcript_full.jsonl");
+    if (!existsSync(fullPath)) return null;
+    const lines = readFileSync(fullPath, "utf-8").split(/\r?\n/);
+    const candidate = lines[lineIndex];
+    if (!candidate?.trim()) return null;
+    const parsed = asObject(JSON.parse(candidate));
+    if (parsed.type !== "USER_INPUT" || typeof parsed.content !== "string") return null;
+    if (
+      expectedStepIndex !== null &&
+      typeof parsed.step_index === "number" &&
+      parsed.step_index !== expectedStepIndex
+    ) {
+      return null;
+    }
+    return parsed.content;
+  } catch {
+    return null;
+  }
+}
+
+export function readLatestTranscriptUserInput(
+  transcriptPath: string,
+): TranscriptUserInput | null {
+  try {
+    const text = readFileSync(transcriptPath, "utf-8");
+    const lines = text.split(/\r?\n/);
+    for (let lineIndex = lines.length - 1; lineIndex >= 0; lineIndex--) {
+      const line = lines[lineIndex];
+      if (!line?.trim()) continue;
+      let record: JsonObject;
+      try {
+        record = asObject(JSON.parse(line));
+      } catch {
+        continue;
+      }
+      if (record.type !== "USER_INPUT" || typeof record.content !== "string") {
+        continue;
+      }
+      const source = asString(record.source);
+      if (source === "MODEL" || source === "SYSTEM") {
+        continue;
+      }
+      const stepIndex =
+        typeof record.step_index === "number" && Number.isInteger(record.step_index)
+          ? record.step_index
+          : null;
+      let rawContent = record.content;
+      const truncated = Array.isArray(record.truncated_fields)
+        ? record.truncated_fields
+        : [];
+      if (truncated.includes("content")) {
+        const fullContent = readFullTranscriptContent(
+          transcriptPath,
+          lineIndex,
+          stepIndex,
+        );
+        if (fullContent !== null) rawContent = fullContent;
+      }
+      const prompt = extractUserPromptText(rawContent);
+      const createdAt = asString(record.created_at) ?? "";
+      const position = stepIndex !== null ? `step:${stepIndex}` : `line:${lineIndex}`;
+      const turnKey = sha256Hex(
+        JSON.stringify({
+          source: "transcript",
+          transcriptPath: resolve(transcriptPath),
+          position,
+          createdAt,
+          promptHash: sha256Hex(prompt),
+        }),
+      );
+      return { prompt, turnKey, lineIndex, stepIndex };
+    }
+  } catch {
+    // 读取失败时回退为 null
+  }
+  return null;
+}
+
+function mintCursorPath(projectDir: string, sessionKey: string): string | null {
+  if (!sessionKey) return null;
+  // 遵守 self-gate：仅在项目已存在 aidlc/ 目录时持久化去重游标，避免污染无关仓库
+  if (!existsSync(join(projectDir, "aidlc"))) return null;
+  return join(
+    projectDir,
+    "aidlc",
+    ".aidlc-sessions",
+    `antigravity-mint-${sha256Hex(sessionKey).slice(0, 16)}.json`,
+  );
+}
+
+function readLastMintedTurnKey(cursorPath: string | null): string | null {
+  if (!cursorPath || !existsSync(cursorPath)) return null;
+  try {
+    const parsed = asObject(JSON.parse(readFileSync(cursorPath, "utf-8")));
+    return parsed.version === 1 && typeof parsed.lastTurnKey === "string"
+      ? parsed.lastTurnKey
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLastMintedTurnKey(cursorPath: string | null, turnKey: string): void {
+  if (!cursorPath) return;
+  try {
+    mkdirSync(dirname(cursorPath), { recursive: true });
+    writeFileSync(
+      cursorPath,
+      `${JSON.stringify({ version: 1, lastTurnKey: turnKey })}\n`,
+      "utf-8",
+    );
+  } catch {
+    // 持久化失败保持 fail-open，绝不阻断人类回合
+  }
+}
+
+function clearMintCursor(projectDir: string, event: JsonObject): void {
+  const sessionKey =
+    resolveSessionId(event) ??
+    asString(event.transcriptPath) ??
+    asString(event.transcript_path) ??
+    "";
+  const cursorPath = mintCursorPath(projectDir, sessionKey);
+  if (!cursorPath) return;
+  try {
+    rmSync(cursorPath, { force: true });
+  } catch {
+    // best-effort 清理
+  }
+}
+
+function resolveMintPayload(event: JsonObject): {
+  prompt: string;
+  turnKey: string | null;
+  shouldMint: boolean;
+} {
+  const explicitPrompt =
+    asString(event.prompt) ??
+    asString(event.user_message) ??
+    asString(event.message);
+  if (explicitPrompt) {
+    const prompt = extractUserPromptText(explicitPrompt);
+    const invocationNum =
+      typeof event.invocationNum === "number" ? event.invocationNum : null;
+    // 显式传入 prompt 时默认直接录入；若来自 PreInvocation 续跑（invocationNum > 1），
+    // 则生成内容指纹参与去重
+    const turnKey =
+      invocationNum !== null
+        ? sha256Hex(
+            JSON.stringify({
+              source: "explicit",
+              promptHash: sha256Hex(prompt),
+            }),
+          )
+        : null;
+    return { prompt, turnKey, shouldMint: prompt.length > 0 };
+  }
+
+  const tp = asString(event.transcriptPath) ?? asString(event.transcript_path);
+  if (tp) {
+    const latest = readLatestTranscriptUserInput(tp);
+    if (latest) {
+      return {
+        prompt: latest.prompt,
+        turnKey: latest.turnKey,
+        shouldMint: latest.prompt.length > 0,
+      };
+    }
+  }
+
+  const lastUserInput = asString(event.lastUserInput);
+  if (lastUserInput) {
+    const prompt = extractUserPromptText(lastUserInput);
+    const turnKey = sha256Hex(
+      JSON.stringify({
+        source: "lastUserInput",
+        promptHash: sha256Hex(prompt),
+      }),
+    );
+    return { prompt, turnKey, shouldMint: prompt.length > 0 };
+  }
+
+  return { prompt: "", turnKey: null, shouldMint: false };
 }
 
 function injectSystemMessage(message: string): string {
@@ -336,49 +588,40 @@ export function dispatchSubcommand(
         JSON.stringify(input),
         projectDir,
       );
+      clearMintCursor(projectDir, event);
       return { stdout: "{}", exitCode: 0 };
     }
 
     case "mint": {
+      const resolved = resolveMintPayload(event);
+      if (!resolved.shouldMint) {
+        return { stdout: "{}", exitCode: 0 };
+      }
+      const sessionKey =
+        resolveSessionId(event) ??
+        asString(event.transcriptPath) ??
+        asString(event.transcript_path) ??
+        "";
+      const cursorPath = mintCursorPath(projectDir, sessionKey);
+      if (
+        resolved.turnKey !== null &&
+        readLastMintedTurnKey(cursorPath) === resolved.turnKey
+      ) {
+        // 同一次人类发言在工具调用返回或 Stop 续跑触发的 PreInvocation 中不重复录入
+        return { stdout: "{}", exitCode: 0 };
+      }
       const input = {
         ...buildClaudeInput("UserPromptSubmit", event),
-        prompt: (() => {
-          const directPrompt =
-            asString(event.prompt) ??
-            asString(event.user_message) ??
-            asString(event.message);
-          if (directPrompt) return directPrompt;
-          const tp =
-            asString(event.transcriptPath) ?? asString(event.transcript_path);
-          if (!tp) return "";
-          try {
-            const text = readFileSync(tp, "utf-8");
-            const lines = text.trim().split(/\r?\n/);
-            for (const line of lines.reverse()) {
-              if (!line.trim()) continue;
-              const record = JSON.parse(line) as JsonObject;
-              if (
-                record.type === "USER_INPUT" &&
-                typeof record.content === "string"
-              ) {
-                const match =
-                  /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(
-                    record.content,
-                  );
-                return (match ? match[1] : record.content).trim();
-              }
-            }
-          } catch {
-            // Fall back to empty prompt if transcript cannot be read.
-          }
-          return "";
-        })(),
+        prompt: resolved.prompt,
       };
-      runCoreWithStderr(
+      const res = runCoreWithStderr(
         "aidlc-record-human-turn.ts",
         JSON.stringify(input),
         projectDir,
       );
+      if (res.code === 0 && resolved.turnKey !== null) {
+        writeLastMintedTurnKey(cursorPath, resolved.turnKey);
+      }
       return { stdout: "{}", exitCode: 0 };
     }
 

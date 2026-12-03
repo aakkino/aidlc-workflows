@@ -544,6 +544,19 @@ describe("t-copilot-directive-budget: every Copilot directive fits VS Code's ter
     const other = say({ kind: "print" });
     expect(other).toContain("report it");
     expect(other).not.toContain("knowledge");
+    // When kept_replies dominates a run-stage payload, point at kept_replies instead of blaming knowledge files.
+    const keptHeavy = oversizeDirectiveMessage(
+      {
+        kind: "run-stage",
+        stage: "scope-definition",
+        kept_replies: { replies: ["x".repeat(25_000)], questions: [], answers: [], note: "kept" },
+      },
+      28_800,
+      { bytes: 28 * 1024, host: null },
+    );
+    expect(keptHeavy).toContain('Largest field: "kept_replies"');
+    expect(keptHeavy).toContain("unconsumed human replies");
+    expect(keptHeavy).not.toContain("knowledge files");
   });
 
   test("when the persona goes ahead, rules that now fit ride with the run-stage", async () => {
