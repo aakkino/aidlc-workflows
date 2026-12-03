@@ -63,26 +63,32 @@ function normalizeAntigravityProjectDir(dir: string): string {
 }
 
 export function resolveCwd(event: JsonObject): string {
-  const fallbackBase =
-    process.env.AIDLC_PROJECT_DIR ??
-    process.env.CLAUDE_PROJECT_DIR ??
-    DEFAULT_PROJECT_DIR;
-  const resolvedBase = isAbsolute(fallbackBase)
-    ? fallbackBase
-    : resolve(DEFAULT_PROJECT_DIR, fallbackBase);
+  // Antigravity may report a tool cwd under Paseo's attachment directory. An
+  // explicit project directory supplied by the host is authoritative: using
+  // event.cwd first makes the AIDLC engine discover runtime files from the
+  // attachment directory and fail before the guard can run.
+  const configuredProjectDir =
+    process.env.AIDLC_PROJECT_DIR ?? process.env.CLAUDE_PROJECT_DIR;
+  if (configuredProjectDir) {
+    const resolvedConfigured = isAbsolute(configuredProjectDir)
+      ? configuredProjectDir
+      : resolve(DEFAULT_PROJECT_DIR, configuredProjectDir);
+    return normalizeAntigravityProjectDir(resolvedConfigured);
+  }
+
   const direct = asString(event.cwd);
   if (direct && isAbsolute(direct)) return normalizeAntigravityProjectDir(direct);
   const roots = event.workspacePaths ?? event.workspace_roots;
   if (Array.isArray(roots)) {
     for (const r of roots) {
       if (typeof r === "string" && r.length > 0) {
-        const candidate = isAbsolute(r) ? r : resolve(resolvedBase, r);
+        const candidate = isAbsolute(r) ? r : resolve(DEFAULT_PROJECT_DIR, r);
         return normalizeAntigravityProjectDir(candidate);
       }
     }
   }
-  if (direct) return normalizeAntigravityProjectDir(resolve(resolvedBase, direct));
-  return normalizeAntigravityProjectDir(resolvedBase);
+  if (direct) return normalizeAntigravityProjectDir(resolve(DEFAULT_PROJECT_DIR, direct));
+  return normalizeAntigravityProjectDir(DEFAULT_PROJECT_DIR);
 }
 
 export function resolveSessionId(event: JsonObject): string | undefined {
