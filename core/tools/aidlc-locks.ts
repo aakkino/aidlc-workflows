@@ -14,7 +14,12 @@ import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, 
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, sep, win32 } from "node:path";
 import { dlopen, FFIType, type Pointer } from "bun:ffi";
-import { knownActiveSpace } from "./aidlc-runtime-paths.ts";
+import {
+  acceptsSyncUploadLinks,
+  hardLinkRefusal,
+  knownActiveSpace,
+  linksSteadyWhileReading,
+} from "./aidlc-runtime-paths.ts";
 
 export const ENGINE_DIR = ".aidlc-engine";
 // Debris the pre-lock (#749-era) marker writer could leave at the record root.
@@ -2067,6 +2072,9 @@ export function sameFileIdentity(
   return left.dev === right.dev && left.ino === right.ino;
 }
 
+// Defined beside hardLinkRefusal, which ends every hardlink refusal with it.
+export { HARDLINK_REMEDY } from "./aidlc-runtime-paths.ts";
+
 // THE read boundary for any path that came from OUTSIDE the workspace — a CLI
 // flag, a value-transport file, a committed ledger row. Returns the contents of a
 // REGULAR file or throws; it never blocks indefinitely and never follows a link.
@@ -2171,13 +2179,13 @@ export function readRegularFileNoFollowOrThrow(
     if (st.nlink === 0) {
       throw changedDuringReadError(`${what} was replaced while it was being read: ${path}`);
     }
+    // A second link is refused unless every other link is a sync client's
+    // upload link (Google Drive Folder backup holds one while it uploads).
+    let syncUploadAccepted = false;
     if (st.nlink !== 1) {
-      throw new Error(
-        `${what} is multiply linked (a hardlink) and is not trusted: ${path}. ` +
-          `A hardlink can alias content from elsewhere on the filesystem into this ` +
-          `directory. Replace it with an independent copy - ` +
-          `cp <file> <file>.copy && mv <file>.copy <file> - and re-run.`,
-      );
+      const { accepted, result } = acceptsSyncUploadLinks(path, st);
+      if (!accepted) throw new Error(hardLinkRefusal(what, path, st.nlink, result));
+      syncUploadAccepted = true;
     }
     if (maxBytes !== undefined && st.size > maxBytes) {
       throw new Error(
@@ -2244,8 +2252,8 @@ export function readRegularFileNoFollowOrThrow(
     }
     const afterFd = fstatSync(fd);
     if (!sameFileIdentity(fileIdentity(afterRealPath), identity) ||
-        afterFd.nlink !== 1 || afterFd.size !== st.size ||
-        afterFd.mtimeMs !== st.mtimeMs || afterFd.ctimeMs !== st.ctimeMs ||
+        !linksSteadyWhileReading(st, afterFd, syncUploadAccepted) ||
+        afterFd.size !== st.size || afterFd.mtimeMs !== st.mtimeMs ||
         bytes.length !== st.size) {
       throw changedDuringReadError(`${what} changed while reading: ${path}`);
     }

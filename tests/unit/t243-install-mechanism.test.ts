@@ -8,6 +8,7 @@ import {
   remainingCleanupTimeoutMs,
   remainingOperationTimeoutMs,
 } from "../harness/test-budget.ts";
+import { COPY_LAUNCH_CONFIG, withCopyLaunchOptions } from "../harness/copy-launch.ts";
 import { EXTENDED_SUBPROCESS_TIMEOUT_MS } from "../../core/tools/aidlc-runtime-budget.ts";
 import { afterAll, beforeAll, describe, expect, test, setDefaultTimeout } from "bun:test";
 import { spawnSync } from "node:child_process";
@@ -95,6 +96,7 @@ import {
   writeOperation,
 } from "../../core/tools/aidlc-transaction.ts";
 import { AIDLC_VERSION } from "../../core/tools/aidlc-version.ts";
+import { writeSessionPidEntry } from "../../core/tools/aidlc-lib.ts";
 import { copyChannelDispatcherCommands } from "../../core/tools/aidlc.ts";
 import { doctorCommandLines, vscodeVisibleOutput } from "../harness/vscode-output-trim.ts";
 import {
@@ -201,7 +203,9 @@ function run(
 
 // The words of a printed command, quoted as quoteCommandArgument quotes them:
 // single quotes (with '' for a quote in PowerShell, or '"'"' in a POSIX
-// shell), and double-quoted JSON strings.
+// shell), double quotes around a Windows word with an apostrophe (every
+// character as written, as PowerShell and Git Bash read it), and double-quoted
+// JSON strings (the only ones with an escaped backslash or quote).
 function printedWords(printed: string): string[] {
   const words: string[] = [];
   let word: string | null = null;
@@ -221,7 +225,7 @@ function printedWords(printed: string): string[] {
       }
     } else if (character === "\"") {
       const quoted = /^"(?:[^"\\]|\\.)*"/.exec(printed.slice(index))?.[0] ?? "\"";
-      word += JSON.parse(quoted) as string;
+      word += /\\[\\"]/.test(quoted) ? JSON.parse(quoted) as string : quoted.slice(1, -1);
       index += quoted.length - 1;
     } else {
       word += character;
@@ -1777,9 +1781,11 @@ describe("t243 project initialization", () => {
         rmSync(path);
         mkdirSync(path);
       }, "baseline is not a regular file"],
+      // A record naming Kiro itself is the refusal that names Kiro's own copy
+      // steps (t-kiro-typed-harness-names).
       ["another harness", (path) => {
-        writeFileSync(path, readFileSync(path, "utf-8").replace("\"distribution\": \"kiro\"", "\"distribution\": \"kiro-ide\""));
-      }, "it names kiro-ide in .kiro"],
+        writeFileSync(path, readFileSync(path, "utf-8").replace("\"distribution\": \"kiro\"", "\"distribution\": \"cursor\""));
+      }, "it names cursor in .kiro"],
       ["wrong shape", (path) => {
         writeFileSync(path, `${JSON.stringify({ ...JSON.parse(readFileSync(path, "utf-8")), files: "none" }, null, 2)}\n`);
       }, "files is not a map of hashes"],
@@ -1877,7 +1883,7 @@ describe("t243 project initialization", () => {
   }, NATIVE_FIXTURE_SETUP_TIMEOUT_MS);
 
   test("a printed command is read back as quoteCommandArgument quoted it, on either shell", () => {
-    for (const value of ["/tmp/a b/it's.ts", "C:\\Users\\RUNNER~1\\it's here.ts", "plain/path.ts"]) {
+    for (const value of ["/tmp/a b/it's.ts", "C:\\Users\\RUNNER~1\\it's here.ts", "C:\\Users\\O'Brien\\proj", "plain/path.ts"]) {
       expect(printedWords(`bun ${quoteCommandArgument(value)} config --harness kiro-v2`))
         .toEqual(["bun", value, "config", "--harness", "kiro-v2"]);
     }
@@ -2876,7 +2882,7 @@ describe("t243 project initialization", () => {
     expect(addCodex.status).toBe(4);
     expect(addCodex.stdout).toContain("predates shared onboarding");
     expect(addCodex.stdout).toContain(
-      "run aidlc config --harness kiro-v2 first - if it still refuses afterwards, its AGENTS.md is exclusive and they cannot coexist in one project",
+      "config --harness kiro-v2 first - if it still refuses afterwards, its AGENTS.md is exclusive and they cannot coexist in one project",
     );
     expect(existsSync(join(project, ".codex"))).toBe(false);
     expect(readFileSync(join(project, "AGENTS.md"), "utf-8")).toBe(agents);
@@ -3198,7 +3204,7 @@ describe("t243 project initialization", () => {
     for (const [version, message] of [
       [
         `${AIDLC_VERSION}-preview.20260101.1`,
-        "predates shared onboarding; run aidlc config --harness copilot first - if it still refuses afterwards, its AGENTS.md is exclusive and they cannot coexist in one project",
+        "config --harness copilot first - if it still refuses afterwards, its AGENTS.md is exclusive and they cannot coexist in one project",
       ],
       ["99.0.0-preview.20260101.1", "cannot coexist"],
     ]) {
@@ -4257,7 +4263,8 @@ describe("t243 project initialization", () => {
 
   // #1406: a run that leaves another harness on another release names it, with
   // the one command that brings it to the release just written, and that
-  // command runs as printed.
+  // command runs as printed (natively, a tree a newer release set up is the
+  // exception: a plain refresh never takes it down).
   test("a refresh names each harness left on another release with the command that brings it there", () => {
     const project = temp("aidlc-t243-trees-behind-");
     mkdirSync(join(project, ".git"));
@@ -4308,10 +4315,12 @@ describe("t243 project initialization", () => {
     expect(plain.stdout).toContain(
       `Claude Code (.claude) is on ${NEXT_VERSION}. To bring it to ${AIDLC_VERSION}: \`bun .kiro/tools/aidlc.ts config --harness claude\`.`,
     );
+    // This tree's own tool is the native one, and natively a plain refresh
+    // never takes down a tree a newer release set up: it says so instead.
     const level = run(join(".kiro", "tools", "aidlc.ts"), ["config", "--harness", "claude"], project, runtimeEnv);
-    expect(level.status, level.stdout + level.stderr).toBe(0);
-    expect(stampOf(".claude")).toBe(AIDLC_VERSION);
-    expect(level.stdout).not.toContain("To bring it to");
+    expect(level.status, level.stdout + level.stderr).toBe(5);
+    expect(level.stdout).toContain(`Nothing changed: this project was set up with AI-DLC ${NEXT_VERSION}`);
+    expect(stampOf(".claude")).toBe(NEXT_VERSION);
 
     // A copied tree no config run has recorded first records its own files,
     // as doctor's row says, so the command after it finds them owned.
@@ -4538,7 +4547,10 @@ describe("t243 project initialization", () => {
       );
       expect(runners.length, distribution).toBeGreaterThan(0);
       const before = new Map(runners.map((rel) => [rel, readFileSync(join(project, rel), "utf-8")]));
-      const configured = run(INIT, [
+      // The copy's own config, launched as the copy launches it: the source tree's would write its own spelling.
+      const tools = join(project, ".aidlc", "tools");
+      const configured = run(`--config=${join(tools, COPY_LAUNCH_CONFIG)}`, [
+        "--no-env-file", join(tools, "aidlc-init.ts"),
         "config", "--project-dir", project, "--from", runtime, "--harness", typedHarnessName(distribution), "--yes",
       ], project);
       expect(configured.status, `${distribution}: ${configured.stdout}${configured.stderr}`).toBe(0);
@@ -4785,6 +4797,134 @@ describe("t243 project initialization", () => {
     expect(planned.stdout).not.toContain("a[i");
     expect(planned.stdout).not.toContain("\u001b");
   }, NATIVE_FIXTURE_SETUP_TIMEOUT_MS);
+
+  // The setup config writes is the team's to share, so the run that first writes a harness's setup into a git clone
+  // says once what git does not track of it, named from the install record; nothing is staged or committed for them.
+  describe("config says once what git does not track of its setup", () => {
+    const SAID = "git does not track AI-DLC's setup";
+    const line = (tool: string, paths: string) =>
+      `Note: ${SAID} for ${tool} in this project yet: ${paths}. Commit them so teammates who use ${tool} get the same setup.`;
+    const git = (cwd: string, ...args: string[]): string => {
+      const result = spawnSync("git", ["-c", "user.name=Pat", "-c", "user.email=pat@example.invalid", ...args], {
+        cwd,
+        encoding: "utf-8",
+      });
+      expect(result.status, `git ${args.join(" ")}: ${result.stdout}${result.stderr}`).toBe(0);
+      return result.stdout;
+    };
+    const repository = (prefix: string, files: Record<string, string> = {}): string => {
+      const project = temp(prefix);
+      git(project, "init", "-q");
+      for (const [path, text] of Object.entries({ "README.md": "# Shop\n", ...files })) {
+        mkdirSync(dirname(join(project, path)), { recursive: true });
+        writeFileSync(join(project, path), text);
+      }
+      git(project, "add", "-A");
+      git(project, "commit", "-q", "-m", "seed");
+      return project;
+    };
+    const configure = (project: string, release: string, harness: string, ...flags: string[]): string => {
+      const result = run(INIT, [
+        "config", "--project-dir", project, "--from", release, "--harness", harness, "--mcp", "none", ...flags,
+      ], project);
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      return result.stdout.replace(/\s+/g, " ");
+    };
+    const times = (out: string) => out.split(SAID).length - 1;
+
+    test("a new project: the first config names the setup once, before its last line, and the next config says nothing", () => {
+      const project = repository("aidlc-t243-setup-new-");
+      const first = configure(project, CLAUDE_RELEASE, "claude");
+      expect(first).toContain(line("Claude Code", ".claude/, aidlc/ and .gitignore"));
+      expect(times(first), first).toBe(1);
+      expect(first.indexOf(SAID)).toBeLessThan(first.indexOf("configured "));
+      // A refresh of a setup that is already here, tracked or not, says nothing.
+      expect(times(configure(project, CLAUDE_RELEASE, "claude"))).toBe(0);
+      expect(git(project, "status", "--porcelain")).toContain("?? .claude/");
+    }, NATIVE_FIXTURE_SETUP_TIMEOUT_MS);
+
+    test("a .gitignore of the project's own is named, and its own untracked .mcp.json is not", () => {
+      const project = repository("aidlc-t243-setup-own-files-", { ".gitignore": "node_modules/\n" });
+      writeFileSync(join(project, ".mcp.json"), `${JSON.stringify({ mcpServers: { mine: { command: "mine" } } })}\n`);
+      const out = configure(project, CLAUDE_RELEASE, "claude");
+      expect(out).toContain(line("Claude Code", ".claude/, aidlc/ and .gitignore"));
+      expect(out).not.toContain(".mcp.json");
+    }, NATIVE_FIXTURE_SETUP_TIMEOUT_MS);
+
+    test("Copilot in a repository that tracks .github/: AI-DLC's folders there are named, a draft of the project's is not", () => {
+      const project = repository("aidlc-t243-setup-github-", { ".github/workflows/ci.yml": "on: push\n" });
+      writeFileSync(join(project, ".github", "my-draft.md"), "draft\n");
+      const out = configure(project, COPILOT_RELEASE, "copilot");
+      expect(times(out), out).toBe(1);
+      expect(out).toContain(".github/agents/");
+      expect(out).not.toContain("my-draft");
+      expect(out).not.toMatch(/\.github\/[,. ]/);
+    }, NATIVE_FIXTURE_SETUP_TIMEOUT_MS);
+
+    test("opencode with the team's own opencode.jsonc: the file AI-DLC wrote its entries into is named", () => {
+      const project = repository("aidlc-t243-setup-jsonc-", { "opencode.jsonc": "{\n  // the team's own\n}\n" });
+      const out = configure(project, OPENCODE_RELEASE, "opencode");
+      expect(git(project, "status", "--porcelain")).toContain(" M opencode.jsonc");
+      expect(out).toContain(line("opencode", ".aidlc/, .opencode/, aidlc/, .gitignore, AGENTS.md and opencode.jsonc"));
+    }, NATIVE_FIXTURE_SETUP_TIMEOUT_MS);
+
+    test("a project in a folder of a bigger repository: the paths named are the project's own", () => {
+      const repo = repository("aidlc-t243-setup-monorepo-", { "apps/shop/README.md": "# Shop\n" });
+      const out = configure(join(repo, "apps", "shop"), CLAUDE_RELEASE, "claude");
+      expect(out).toContain(line("Claude Code", ".claude/, aidlc/ and .gitignore"));
+      expect(out).not.toContain("apps/shop/.claude");
+    }, NATIVE_FIXTURE_SETUP_TIMEOUT_MS);
+
+    test("a teammate on a second harness: the first config for it names that setup once", () => {
+      const project = repository("aidlc-t243-setup-second-");
+      configure(project, CLAUDE_RELEASE, "claude");
+      git(project, "add", "-A");
+      git(project, "commit", "-q", "-m", "Set up AI-DLC");
+      const codex = configure(project, CODEX_RELEASE, "codex");
+      expect(codex).toContain(line("Codex CLI", ".agents/, .codex/ and AGENTS.md"));
+      expect(times(codex), codex).toBe(1);
+      expect(times(configure(project, CODEX_RELEASE, "codex"))).toBe(0);
+    }, NATIVE_FIXTURE_SETUP_TIMEOUT_MS);
+
+    test("silent for a committed or staged setup, outside git, an ignored setup, a section, and --quiet, --json or --dry-run", () => {
+      const committed = repository("aidlc-t243-setup-committed-");
+      configure(committed, CLAUDE_RELEASE, "claude");
+      git(committed, "add", "-A");
+      git(committed, "commit", "-q", "-m", "Set up AI-DLC");
+      const clone = temp("aidlc-t243-setup-clone-");
+      git(clone, "clone", "-q", committed, "shop");
+      expect(times(configure(join(clone, "shop"), CLAUDE_RELEASE, "claude"))).toBe(0);
+      // Git's index holds the record even where its folder is gone from the clone.
+      for (const keep of ["commit", "stage"]) {
+        const project = repository(`aidlc-t243-setup-${keep}-`);
+        configure(project, CLAUDE_RELEASE, "claude");
+        git(project, "add", "-A");
+        if (keep === "commit") git(project, "commit", "-q", "-m", "Set up AI-DLC");
+        rmSync(join(project, ".claude"), { recursive: true, force: true });
+        expect(times(configure(project, CLAUDE_RELEASE, "claude")), keep).toBe(0);
+      }
+      // A setup the project committed without its record (a copied one) is not new when config first records it.
+      const copied = repository("aidlc-t243-setup-copied-");
+      configure(copied, CLAUDE_RELEASE, "claude");
+      git(copied, "add", "-A");
+      git(copied, "rm", "-q", "--cached", ".claude/tools/data/aidlc-manifest.json");
+      git(copied, "commit", "-q", "-m", "Copy AI-DLC");
+      rmSync(join(copied, ".claude", "tools", "data", "aidlc-manifest.json"));
+      expect(times(configure(copied, CLAUDE_RELEASE, "claude"))).toBe(0);
+      const section = repository("aidlc-t243-setup-section-");
+      expect(times(configure(section, CLAUDE_RELEASE, "claude"))).toBe(1);
+      const project = run(INIT, ["config", "project", "--project-dir", section, "--harness", "claude", "--mcp", "none", "--yes"], section);
+      expect(project.status, project.stdout + project.stderr).toBe(0);
+      expect(project.stdout).not.toContain(SAID);
+      expect(times(configure(temp("aidlc-t243-setup-outside-"), CLAUDE_RELEASE, "claude"))).toBe(0);
+      const ignored = repository("aidlc-t243-setup-ignored-");
+      writeFileSync(join(ignored, ".git", "info", "exclude"), ".claude/\naidlc/\n");
+      expect(times(configure(ignored, CLAUDE_RELEASE, "claude"))).toBe(0);
+      for (const flag of ["--quiet", "--json", "--dry-run"]) {
+        expect(times(configure(repository("aidlc-t243-setup-flag-"), CLAUDE_RELEASE, "claude", flag)), flag).toBe(0);
+      }
+    }, NATIVE_FIXTURE_SETUP_TIMEOUT_MS);
+  });
 
   test("unmarked harmless AI-DLC rules remain user-owned in a real git repository", () => {
     const project = temp("aidlc-t243-visible-records-");
@@ -9098,7 +9238,7 @@ describe("t243 projection channel", () => {
         copyFiles.filter((path) => /\.(md|mdc|json|toml|hook|ts)$/.test(path)))).join("\n");
       const releaseText = (await projectionTexts(release,
         walkFiles(release).filter((path) => /\.(md|mdc|json|toml|hook|ts)$/.test(path)))).join("\n");
-      expect(copyText).toContain(`bun ${manifest.harnessDir}/tools/aidlc.ts`);
+      expect(copyText).toContain(withCopyLaunchOptions(`bun ${manifest.harnessDir}/tools/aidlc.ts`));
       expect(releaseText).not.toMatch(
         new RegExp(`\\bbun\\s+[^\\n]*${manifest.harnessDir.replace(".", "\\.")}/(?:tools|hooks)/aidlc`),
       );
@@ -9336,6 +9476,7 @@ describe("t243 projection channel", () => {
           "sha256:b87a3ec2c39cb24074c6fa37f626e9d150d435d18069fbd0c762fdbd70719c5c",
           "sha256:a885fe6b7137ba16e0c24ce168b30ef5c780fe9991fc2d6bdff10cc15ad83c05",
           "sha256:7b09e1c003a983ea0c328b7935b2305f35efb8a0927a0bc9f0f7c21c6b3e13d4",
+          "sha256:70ff9864c0ae854845b4485f7c4830b580a9cf6b395a61aaf5cfc904901709bf",
         ],
       },
     };
@@ -9707,5 +9848,212 @@ describe("t243 projection channel", () => {
     expect(() => projectionFiles(mismatched)).toThrow(
       "cannot use legacy whole-file signatures",
     );
+  });
+});
+
+// --- a pinned release is checked once per session --------------------------
+//
+// The dispatcher checks a pinned release's binary and every runtime file on its
+// first call in a session, records the pass beside the session's pid entry
+// (aidlc/.aidlc-sessions/pids/<pid>.release-check), and on later calls of that
+// chat in that process skips only the hashing. The session is the walk's
+// nearest mapped ancestor; here this test's parent process, mapped as
+// session-start maps a host. Every miss falls to the full check.
+describe("t243 a pinned release is checked once per session", () => {
+  const SESSION_A = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+  const SESSION_B = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb";
+  const argv = (project: string) => ["engine", "status", "--project-dir", project];
+  const refused = (version: string) => expect.objectContaining({
+    kind: "failure",
+    message: `this project requires ${version}, which is not installed completely`,
+  });
+
+  // One release installed and the project pinned to it, run with the scratch
+  // install root, so the dispatcher's checks read that release.
+  function pinnedProject(versions: readonly string[] = [AIDLC_VERSION], pin = versions[0]) {
+    const machine = temp("aidlc-t243-session-check-machine-");
+    const project = temp("aidlc-t243-session-check-project-");
+    mkdirSync(join(project, ".git"));
+    const env = { AIDLC_INSTALL_ROOT: machine, AIDLC_BIN_DIR: join(machine, "bin") };
+    for (const version of versions) {
+      const installed = run(LIFECYCLE, ["versions", "install", version, "--from", fixtureReleaseBytes(version)], project, env);
+      expect(installed.status, installed.stdout + installed.stderr).toBe(0);
+    }
+    const pinned = run(INIT, ["config", "--pin", pin, "--project-dir", project], project, env);
+    expect(pinned.status, pinned.stdout + pinned.stderr).toBe(0);
+    const runtime = join(machine, "versions", pin, "runtime");
+    const file = join(runtime, walkFiles(runtime).find((path) => !path.endsWith("aidlc-stamp.json")) as string);
+    const original = readFileSync(file);
+    return {
+      machine,
+      project,
+      pidDir: join(project, "aidlc", ".aidlc-sessions", "pids"),
+      damage: () => writeFileSync(file, Buffer.concat([original, Buffer.from("\ndamaged\n")])),
+      repair: () => writeFileSync(file, original),
+    };
+  }
+
+  function withMachine<T>(machine: string, body: () => T): T {
+    const saved = { root: process.env.AIDLC_INSTALL_ROOT, bin: process.env.AIDLC_BIN_DIR };
+    process.env.AIDLC_INSTALL_ROOT = machine;
+    process.env.AIDLC_BIN_DIR = join(machine, "bin");
+    try {
+      return body();
+    } finally {
+      if (saved.root === undefined) delete process.env.AIDLC_INSTALL_ROOT;
+      else process.env.AIDLC_INSTALL_ROOT = saved.root;
+      if (saved.bin === undefined) delete process.env.AIDLC_BIN_DIR;
+      else process.env.AIDLC_BIN_DIR = saved.bin;
+    }
+  }
+
+  const releaseCheck = (pidDir: string) => join(pidDir, `${process.ppid}.release-check`);
+
+  test("a release checked once in a session is not hashed again in that session, and a new chat checks again", () => {
+    const pinned = pinnedProject();
+    withMachine(pinned.machine, () => {
+      writeSessionPidEntry(pinned.project, process.ppid, SESSION_A);
+      expect(resolvePinnedDispatch(argv(pinned.project), pinned.project, { reserve: true })).toEqual({ kind: "none" });
+      expect(existsSync(releaseCheck(pinned.pidDir))).toBe(true);
+      pinned.damage();
+      // The same chat in the same process: the pass stands, damage is caught next session.
+      expect(resolvePinnedDispatch(argv(pinned.project), pinned.project, { reserve: true })).toEqual({ kind: "none" });
+      // A new chat mapped on the same process checks in full.
+      writeSessionPidEntry(pinned.project, process.ppid, SESSION_B);
+      expect(resolvePinnedDispatch(argv(pinned.project), pinned.project, { reserve: true })).toEqual(refused(AIDLC_VERSION));
+      // So do config's own probe, doctor's inspection, and every call outside the dispatcher.
+      writeSessionPidEntry(pinned.project, process.ppid, SESSION_A);
+      expect(resolvePinnedDispatch(argv(pinned.project), pinned.project)).toEqual(refused(AIDLC_VERSION));
+      expect(inspectInstalledVersion(AIDLC_VERSION).complete).toBe(false);
+      pinned.repair();
+    });
+  });
+
+  test("a marked call still refuses a release whose runtime inventory or file modes changed", () => {
+    const pinned = pinnedProject();
+    withMachine(pinned.machine, () => {
+      writeSessionPidEntry(pinned.project, process.ppid, SESSION_A);
+      expect(resolvePinnedDispatch(argv(pinned.project), pinned.project, { reserve: true })).toEqual({ kind: "none" });
+      const runtime = join(pinned.machine, "versions", AIDLC_VERSION, "runtime");
+      const extra = join(runtime, walkFiles(runtime)[0].split(/[\\/]/)[0], "extra-file.txt");
+      writeFileSync(extra, "not in the baseline\n");
+      expect(resolvePinnedDispatch(argv(pinned.project), pinned.project, { reserve: true })).toEqual(refused(AIDLC_VERSION));
+      rmSync(extra);
+      expect(resolvePinnedDispatch(argv(pinned.project), pinned.project, { reserve: true })).toEqual({ kind: "none" });
+      // Windows keeps no POSIX mode bits to change.
+      if (process.platform !== "win32") {
+        const file = join(runtime, walkFiles(runtime)[0]);
+        const before = statSync(file).mode & 0o777;
+        chmodSync(file, before === 0o600 ? 0o644 : 0o600);
+        expect(resolvePinnedDispatch(argv(pinned.project), pinned.project, { reserve: true })).toEqual(refused(AIDLC_VERSION));
+        chmodSync(file, before);
+      }
+    });
+  });
+
+  test("a call with no session, or a session whose entry has no start time, checks every time", () => {
+    const pinned = pinnedProject();
+    withMachine(pinned.machine, () => {
+      // No mapped ancestor: this project's pids folder is empty.
+      expect(resolvePinnedDispatch(argv(pinned.project), pinned.project, { reserve: true })).toEqual({ kind: "none" });
+      expect(resolvePinnedDispatch(argv(pinned.project), pinned.project, { reserve: true })).toEqual({ kind: "none" });
+      expect(existsSync(pinned.pidDir) ? readdirSync(pinned.pidDir) : []).toEqual([]);
+      pinned.damage();
+      expect(resolvePinnedDispatch(argv(pinned.project), pinned.project, { reserve: true })).toEqual(refused(AIDLC_VERSION));
+      pinned.repair();
+      // An entry with no start time is no session: nothing is recorded for it.
+      writeSessionPidEntry(pinned.project, process.ppid, SESSION_A, Date.now() + 2_000, { ppid: 1, startTime: null });
+      expect(resolvePinnedDispatch(argv(pinned.project), pinned.project, { reserve: true })).toEqual({ kind: "none" });
+      expect(existsSync(releaseCheck(pinned.pidDir))).toBe(false);
+      // Not even a record written by hand for it.
+      writeFileSync(releaseCheck(pinned.pidDir), `${JSON.stringify({ sessionId: SESSION_A, startTime: null })}\n`);
+      pinned.damage();
+      expect(resolvePinnedDispatch(argv(pinned.project), pinned.project, { reserve: true })).toEqual(refused(AIDLC_VERSION));
+      pinned.repair();
+    });
+  });
+
+  test("a record for another release, distribution, executable or session checks again", () => {
+    const pinned = pinnedProject();
+    withMachine(pinned.machine, () => {
+      writeSessionPidEntry(pinned.project, process.ppid, SESSION_A);
+      expect(resolvePinnedDispatch(argv(pinned.project), pinned.project, { reserve: true })).toEqual({ kind: "none" });
+      const recorded = JSON.parse(readFileSync(releaseCheck(pinned.pidDir), "utf-8")) as Record<string, unknown>;
+      expect(recorded).toEqual(expect.objectContaining({ sessionId: SESSION_A, version: AIDLC_VERSION }));
+      pinned.damage();
+      for (const change of [
+        { version: NEXT_VERSION },
+        { distribution: "some-other-harness" },
+        { executable: join(pinned.machine, "elsewhere", "aidlc") },
+        { sessionId: SESSION_B },
+        { startTime: "another-start" },
+      ]) {
+        writeFileSync(releaseCheck(pinned.pidDir), `${JSON.stringify({ ...recorded, ...change })}\n`);
+        expect(
+          resolvePinnedDispatch(argv(pinned.project), pinned.project, { reserve: true }),
+          JSON.stringify(change),
+        ).toEqual(refused(AIDLC_VERSION));
+      }
+      pinned.repair();
+    });
+  });
+
+  test("a pin to another release is reserved when its hashing is skipped", () => {
+    const pinned = pinnedProject([AIDLC_VERSION, NEXT_VERSION], NEXT_VERSION);
+    withMachine(pinned.machine, () => {
+      writeSessionPidEntry(pinned.project, process.ppid, SESSION_A);
+      const first = resolvePinnedDispatch(argv(pinned.project), pinned.project, { reserve: true });
+      expect(first).toEqual(expect.objectContaining({ kind: "execute", version: NEXT_VERSION }));
+      if (first.kind === "execute") first.release?.();
+      expect(existsSync(releaseCheck(pinned.pidDir))).toBe(true);
+      pinned.damage();
+      const second = resolvePinnedDispatch(argv(pinned.project), pinned.project, { reserve: true });
+      expect(second).toEqual(expect.objectContaining({ kind: "execute", version: NEXT_VERSION }));
+      const reservations = join(pinned.machine, "reservations");
+      expect(readdirSync(reservations).some((name) => name.startsWith(`${NEXT_VERSION}-${process.pid}-`))).toBe(true);
+      if (second.kind === "execute") second.release?.();
+      pinned.repair();
+    });
+  });
+
+  test("the dispatcher's record sweeps a release check left beside an entry that is gone", () => {
+    const pinned = pinnedProject();
+    withMachine(pinned.machine, () => {
+      writeSessionPidEntry(pinned.project, process.ppid, SESSION_A);
+      const orphan = join(pinned.pidDir, "999900777.release-check");
+      writeFileSync(orphan, "{}\n");
+      expect(resolvePinnedDispatch(argv(pinned.project), pinned.project, { reserve: true })).toEqual({ kind: "none" });
+      expect(existsSync(orphan)).toBe(false);
+      expect(existsSync(releaseCheck(pinned.pidDir))).toBe(true);
+    });
+  });
+
+  test("a read-only engine probe writes no record and sweeps nothing", () => {
+    const pinned = pinnedProject();
+    withMachine(pinned.machine, () => {
+      writeSessionPidEntry(pinned.project, process.ppid, SESSION_A);
+      const orphan = join(pinned.pidDir, "999900778.release-check");
+      writeFileSync(orphan, "{}\n");
+      const saved = process.env.AIDLC_STOP_HOOK_PROBE;
+      process.env.AIDLC_STOP_HOOK_PROBE = "1";
+      try {
+        expect(resolvePinnedDispatch(argv(pinned.project), pinned.project, { reserve: true })).toEqual({ kind: "none" });
+      } finally {
+        if (saved === undefined) delete process.env.AIDLC_STOP_HOOK_PROBE;
+        else process.env.AIDLC_STOP_HOOK_PROBE = saved;
+      }
+      expect(existsSync(releaseCheck(pinned.pidDir))).toBe(false);
+      expect(existsSync(orphan)).toBe(true);
+    });
+  });
+
+  test("only the dispatcher's call may leave out the hashing", () => {
+    const sites = readdirSync(join(REPO_ROOT, "core", "tools"))
+      .filter((name) => name.endsWith(".ts"))
+      .flatMap((name) => {
+        const text = readFileSync(join(REPO_ROOT, "core", "tools", name), "utf-8");
+        return (text.match(/hashes: false/g) ?? []).map(() => name);
+      });
+    expect(sites).toEqual(["aidlc-lifecycle.ts"]);
   });
 });

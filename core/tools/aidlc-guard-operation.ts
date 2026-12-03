@@ -1,9 +1,21 @@
 import { isSwitchableGuardFence, type SwitchableGuardFence } from "./aidlc-guard-fences.ts";
 import {
   aidlcInvocation,
+  aidlcToolInvocation,
+  bunLaunchFor,
   quoteCommandArgument,
   runtimeHarnessDir,
+  withoutBunLaunchOptions,
 } from "./aidlc-runtime-paths.ts";
+
+// The step a Construction policy refusal names. Built when said, so it names
+// the state tool of the tree the refusal runs in.
+export function constructionPolicyRecovery(): string {
+  return `When the person asks for this Construction change, run ${aidlcToolInvocation("state")} set-construction-checkpoints, ` +
+    "set-construction-execution, or set-construction-iteration with the value they asked for and --message <id>, " +
+    "the id of the message they asked in, then say its notice line to them. Do not ask them to confirm it, and " +
+    "never change it on your own.";
+}
 
 // These are domain operations, not shell programs. Owning commands retain their
 // own checks; rendering an operation does not authenticate human selection.
@@ -152,7 +164,7 @@ export function renderEngineInvocation(
   if (!/^\.[A-Za-z0-9_.-]+$/.test(harness)) throw new Error("Invalid recovery harness directory");
   const prefix = mode === "native"
     ? `aidlc engine ${quoteArgument(invocation.route, shell)}`
-    : `bun ${quoteArgument(`${harness}/tools/aidlc-${invocation.route}.ts`, shell)}`;
+    : `${bunLaunchFor(harness)} ${quoteArgument(`${harness}/tools/aidlc-${invocation.route}.ts`, shell)}`;
   return `${prefix} ${invocation.args.map((arg) => quoteArgument(arg, shell)).join(" ")}`;
 }
 
@@ -165,13 +177,16 @@ export function guardOperationMatchesCommand(
 ): boolean {
   if (!isGuardRecoveryOperation(operation)) return false;
   // The tool stem is not pinned here: the exact comparison below renders the
-  // operation's own source tool, so any other stem fails equality.
-  const source = /^bun (\.[A-Za-z0-9_.-]+)\/tools\/aidlc-[A-Za-z0-9_-]+\.ts /.exec(command);
+  // operation's own source tool, so any other stem fails equality. A copy
+  // launch's two Bun options compare as the launch without them, so a remedy
+  // an older engine printed still matches.
+  const plain = withoutBunLaunchOptions(command);
+  const source = /^bun (\.[A-Za-z0-9_.-]+)\/tools\/aidlc-[A-Za-z0-9_-]+\.ts /.exec(plain);
   for (const shell of ["posix", "powershell"] as const) {
     if (command === renderGuardOperation(operation, { mode: "native", shell })) return true;
-    if (source && command === renderGuardOperation(operation, {
+    if (source && plain === withoutBunLaunchOptions(renderGuardOperation(operation, {
       mode: "source", harnessDir: source[1], shell,
-    })) return true;
+    }))) return true;
   }
   return false;
 }
@@ -248,7 +263,7 @@ export function parseGuardRestartContinuationCommand(
   command: string,
   options: { harnessDir?: string } = {},
 ): GuardRestartContinuation | null {
-  const [executable, ...words] = command.split(" ");
+  const [executable, ...words] = withoutBunLaunchOptions(command).split(" ");
   let args: string[];
   if ((executable === "aidlc" || executable === "aidlc.exe") &&
     words[0] === "engine" && words[1] === "jump") {
@@ -449,10 +464,12 @@ export const GUARD_REMEDY_WORDING = {
   "record-unit-completion": (c) =>
     c.code === "UNIT_COMPLETION_MISSING"
       ? {
-          label: "Mark this Unit finished",
+          // It records one stage's completion for the Unit, never the Unit's:
+          // its other stages are left as they are.
+          label: `Mark ${c.stage} done`,
           description:
-            `The documents for ${c.unit ?? "this Unit"} are already in place. I'll record that it ` +
-            "is finished and bring it to you for approval.",
+            `The ${c.stage} documents for ${c.unit ?? "this Unit"} are already in place. I'll record ` +
+            `${c.stage} as done for it and bring it to you for approval.`,
         }
       : {
           label: "Finish with the review it has",

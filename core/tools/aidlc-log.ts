@@ -6,6 +6,8 @@
 // (the §12a reviewer step). Orchestrator-callable; state tool doesn't own these
 // because they fire per-question / per-review, not per state transition.
 
+import { reviewedSourceMoved } from "./aidlc-swarm-source.ts";
+import { constructionPolicyRecovery } from "./aidlc-guard-operation.ts";
 import { projectDirFlag, settleClaudeTurnsFirst } from "./aidlc-claude-turn-pending.ts";
 import { CHANGE_NOTICES_NOTE, otherWorkNote, reviewRequestNote, reviewVerdictNote } from "./aidlc-directive.ts";
 import { spawnSync } from "node:child_process";
@@ -33,6 +35,7 @@ import {
   proveMessage,
   readMessage,
   REQUEST_MAX_BYTES,
+  requestMessageStep,
   type StoredMessage,
   SUMMARY_CHANGES_QUESTION,
 } from "./aidlc-message-store.ts";
@@ -99,7 +102,6 @@ import {
   verificationCommandRecovery,
   validConstructionPolicyChange,
   CONSTRUCTION_POLICY_CHECKPOINT,
-  CONSTRUCTION_POLICY_RECOVERY,
   checkSummaryConfirmationEvidence,
   claimAttemptFields,
   clearSummaryAuthorization,
@@ -184,7 +186,6 @@ import {
   MESSAGE_SPENDING_EVENTS,
   readAuditShardEvents,
   backgroundAgentOutSince,
-  isRequestTurn,
   CONFIG_KEYS,
   latestReplyAfter,
   repliesAfter,
@@ -281,6 +282,7 @@ import {
   writeBaselineSourceSnapshot,
   writeUnitSourceSnapshot,
   writeWorkspaceSourceSnapshot,
+  readWorkspaceSourceSnapshot,
   otherOpenWorkClaims,
   PLAN_APPROVAL_ASKED_BY_ENGINE,
   planApprovalAskIsOpen,
@@ -331,7 +333,7 @@ import {
   REVIEW_TESTING_CONTRACT_FIELD,
   reviewedTestingContract,
 } from "./aidlc-testing-posture.js";
-import { aidlcDispatcherInvocation, aidlcEngineCommand, aidlcToolInvocation, compiledExecutable, entrySkillInvocation, quoteCommandArgument, swarmUnitTestCommand } from "./aidlc-runtime-paths.ts";
+import { aidlcDispatcherInvocation, aidlcEngineCommand, aidlcToolInvocation, bunLaunchFlags, compiledExecutable, entrySkillInvocation, quoteCommandArgument, swarmUnitTestCommand } from "./aidlc-runtime-paths.ts";
 import { DEFAULT_SUBPROCESS_TIMEOUT_MS } from "./aidlc-runtime-budget.ts";
 import { chatTookStepHere } from "./aidlc-record-core.ts";
 import { personGitNameField } from "./aidlc-git-name.ts";
@@ -634,19 +636,6 @@ const ANSWER_OPTIONS: ReadonlySet<string> = new Set([
   "--details-file", "--on-instruction-file", "--request-file", "--ends-turn", ...CONFIG_KEYS.map((key) => `--${key}`),
 ]);
 
-// The person has said something in this piece of work: a turn that can carry a
-// request, or the request that started it. Their handing a choice over can
-// come before the question, so the words are what the record keeps.
-function personSpokeInThisWork(pd: string): boolean {
-  try {
-    return readAuditShardEvents(pd).some((row) =>
-      isRequestTurn(row) ||
-      (row.event === "WORKFLOW_STARTED" && (auditBlockField(row.block, "Request") ?? "").trim() !== ""));
-  } catch {
-    return false;
-  }
-}
-
 function verificationCommandFromFlags(pd: string, flags: Record<string, string>) {
   if ((flags.command !== undefined) === (flags["command-file"] !== undefined)) {
     error("Verification command requires exactly one of --command or --command-file. " + verificationCommandRecovery(flags.stage));
@@ -932,7 +921,7 @@ function handlePlanApprovalBatch(
 // `--session` is only an override, so the agent never hunts for a session id.
 function constructionPolicyFields(pd: string, flags: Record<string, string>): Record<string, string> {
   if (!validConstructionPolicyChange(flags.field, flags.value)) {
-    error("Construction policy requires a valid --field and --value: Construction Checkpoints (enabled|disabled), Construction Execution (serial|swarm), or Construction Iteration (unit-major|stage-major). " + CONSTRUCTION_POLICY_RECOVERY);
+    error("Construction policy requires a valid --field and --value: Construction Checkpoints (enabled|disabled), Construction Execution (serial|swarm), or Construction Iteration (unit-major|stage-major). " + constructionPolicyRecovery());
   }
   if (flags.single !== undefined || flags.unit !== undefined) {
     error("Construction policy applies to the whole intent; omit --single and --unit.");
@@ -948,7 +937,7 @@ function constructionPolicyFields(pd: string, flags: Record<string, string>): Re
   if (!session) {
     error(
       "Could not tell which session this is. Run the command again with --session set to the Runtime Session " +
-        "shown in this session's AI-DLC context. " + CONSTRUCTION_POLICY_RECOVERY,
+        "shown in this session's AI-DLC context. " + constructionPolicyRecovery(),
     );
   }
   return { Checkpoint: CONSTRUCTION_POLICY_CHECKPOINT, Field: flags.field, Value: flags.value, Session: session };
@@ -1403,7 +1392,7 @@ function handleDecision(args: string[]): void {
     Object.assign(fields, policyFields);
     const options = optionsList(flags.options);
     if (options.length !== 2 || options[0] !== "Approve" || options[1] !== "Request Changes") {
-      error('Construction policy decision requires --options "Approve,Request Changes". ' + CONSTRUCTION_POLICY_RECOVERY);
+      error('Construction policy decision requires --options "Approve,Request Changes". ' + constructionPolicyRecovery());
     }
   }
   if (planEvidence) Object.assign(fields, planApprovalFields(planEvidence));
@@ -1575,7 +1564,7 @@ function handleAnswers(args: string[]): void {
   const { positional, flags } = parseFlags(args);
   if (!flags.stage) error("Missing --stage <slug>");
   if (positional.length > 0 || Object.keys(flags).some((key) => !["stage", "unit"].includes(key))) {
-    error("Usage: aidlc-log answers --stage <slug> [--unit <unit>]");
+    error(`Usage: ${aidlcToolInvocation("log")} answers --stage <slug> [--unit <unit>]`);
   }
   const pd = resolveProjectDir(projectDir);
   // An open isolated run with no work keeps its rows in the space's own record.
@@ -2621,7 +2610,7 @@ function handleAnswer(args: string[]): void {
 
     if (policyFields) {
       if (!pendingConstructionPolicyDecision(pd, flags.stage, fields.Field, fields.Value)) {
-        error("No matching pending DECISION_RECORDED with the same Field and Value exists in the current workflow. " + CONSTRUCTION_POLICY_RECOVERY);
+        error("No matching pending DECISION_RECORDED with the same Field and Value exists in the current workflow. " + constructionPolicyRecovery());
       }
       requireProtectedResponse(pd, fields.Session, {
         kind: "construction-policy",
@@ -3013,8 +3002,8 @@ function handleAnswer(args: string[]): void {
       ) {
         error(
           "Cannot record this approval choice because no new human reply has arrived. "
-            + "After the human types their choice, use aidlc-orchestrate.ts report --result "
-            + "approved or rejected; do not use aidlc-log.ts answer for an approval."
+            + `After the human types their choice, use ${aidlcToolInvocation("orchestrate")} report --result `
+            + `approved or rejected; do not use ${aidlcToolInvocation("log")} answer for an approval.`
             + unattendedHumanPresenceHint(pd),
         );
       }
@@ -3034,7 +3023,7 @@ function handleAnswer(args: string[]): void {
     // to the presence test below.
     // A choice the person left to the agent names the message that left it the
     // same way, which may also have given an approval ("approve, the rest is up
-    // to you"); with none named, the answer is the agent's own, with no claim.
+    // to you").
     let named: StoredMessage | null = null;
     if (!autonomousDecision) {
       const request = { request: instruction !== undefined };
@@ -3058,44 +3047,53 @@ function handleAnswer(args: string[]): void {
     // another answer already names it: the question's own row says which, the
     // latest on this clone's shard, where the reply turns are read (a
     // teammate's shard can sort after it and hold an older one).
-    const ownQuestion = decisionRowsInScope(ownShardRows(pd).mine, flags.stage, flags.unit).at(-1);
+    const { mine } = ownShardRows(pd);
+    const ownQuestion = decisionRowsInScope(mine, flags.stage, flags.unit).at(-1);
     if (named !== null) {
       fields["Message Id"] = named.id;
       const namedWords = named.words === null ? null : personsWordsText(named.words);
       if (namedWords && !isNonAnswer(namedWords)) fields["Person Reply"] = namedWords;
-    } else if (instruction === undefined && !autonomousDecision) {
+    } else if (!autonomousDecision) {
       const reply = personsGateReply(pd, invokingChat(pd), flags.stage, ownQuestion);
       if (reply.words) fields["Person Reply"] = reply.words;
       if (reply.messageId) fields["Message Id"] = reply.messageId;
       Object.assign(fields, windowMessageIds(reply));
     }
+    // A choice left to the agent stands on the message named, or on a reply of
+    // theirs since its question opened (that question's row, on this clone's
+    // shard): a reply from before it gave the agent no choice to make, unless
+    // the agent names it. Any other answer keeps the floor below, a reply no
+    // decision has used yet, logged before or after its question. The record
+    // says the agent chose, reading a message of theirs, only beside that
+    // message; words the agent passed with the flag are its own and claim
+    // nothing.
+    const sinceItsQuestion = instruction === undefined ||
+      (ownQuestion !== undefined && mine.some((row) => row.pos > ownQuestion.pos && isReplyTurn(row)));
     if (instruction !== undefined) {
-      if (!personSpokeInThisWork(pd)) {
-        error("Nothing the person said in this piece of work is on record, so no choice was left to you. Ask them." +
-          unattendedHumanPresenceHint());
-      }
-      // The record says the agent chose, reading a message of theirs, only
-      // beside that message, whose whole words it keeps; words the agent
-      // passed with the flag are its own and claim nothing.
-      if (named !== null) {
+      if (fields["Message Id"] !== undefined && (named !== null || sinceItsQuestion)) {
         fields["Answer Source"] = ANSWER_SOURCE_ON_INSTRUCTION;
       }
       if (instruction !== "") fields[CONDUCTOR_SUMMARY_FIELD] = instruction;
-    } else if (autonomousDecision) {
+    }
+    if (autonomousDecision) {
       // autonomous Construction: no human presence required
     } else if (humanPresenceGuardDisabled()) {
       // scoped test off-switch
     } else if (named !== null) {
       // The proved message is the person's reply to this question.
-    } else if (!humanActedSinceLastAnswer(pd)) {
+    } else if (!humanActedSinceLastAnswer(pd) || !sinceItsQuestion) {
       // One reply answers every question the agent asked, each as its own
-      // answer: an answer spends no reply.
+      // answer: an answer spends no reply. The command step says the turn since
+      // the last decision was a command, so it is for no reply since then.
+      const tail = (humanActedSinceLastAnswer(pd) ? "" : commandTurnHint(pd)) + unattendedHumanPresenceHint(pd);
       error(
         keptMessageRefusal(pd) ??
-          "Cannot record this answer because no new human reply has arrived for the question. "
-          + "Wait for the human to type an answer, then try again."
-          + commandTurnHint(pd)
-          + unattendedHumanPresenceHint(pd),
+          (instruction === undefined
+            ? "Cannot record this answer because no new human reply has arrived for the question. " +
+              "Wait for the human to type an answer, then try again." + tail
+            : requestMessageStep(pd, "Cannot record this answer as a choice left to you: no reply of the person's " +
+              "is on record since this question was asked. Ask them, end the turn, and record the choice " +
+              "they make." + tail)),
       );
     }
 
@@ -3472,10 +3470,10 @@ export function reviewRecoverySpentMessage(
       `Do not put autonomous Unit "${autonomousBolt.unit}" in --claimed and do ` +
       "not run finalize or merge it. Halt and ask the human whether to restart " +
       `the Bolt attempt. On an approved retry, return to the main workspace, run ` +
-      `\`aidlc-bolt.ts abort --name "${autonomousBolt.unit}" --slug "${slug}" ` +
+      `\`${aidlcToolInvocation("bolt")} abort --name "${autonomousBolt.unit}" --slug "${slug}" ` +
       `--reason "stale review recovery exhausted" --discard\`. After success, ` +
       "use the retry-discard SAY line in stage-protocol-swarm.md. Then rerun the " +
-      `current \`aidlc-swarm.ts prepare\` step for Unit "${autonomousBolt.unit}" in` +
+      `current \`${aidlcDispatcherInvocation("swarm prepare")}\` step for Unit "${autonomousBolt.unit}" in` +
       `${batch} with the original base/repo arguments. The fresh Bolt attempt ` +
       "restores one review allowance without claiming convergence. Do not " +
       "record a Request Changes decision on the human's behalf.",
@@ -3634,7 +3632,7 @@ export function readEngineUnitDirective(
       ? [executable, "engine", "orchestrate", ...subargs]
       : [
           process.execPath,
-          fileURLToPath(new URL("./aidlc-orchestrate.ts", import.meta.url)),
+          ...bunLaunchFlags(), fileURLToPath(new URL("./aidlc-orchestrate.ts", import.meta.url)),
           ...subargs,
         ];
     const result = spawnSync(command[0], command.slice(1), {
@@ -3854,6 +3852,17 @@ function stageBox(state: string, stage: string): string | undefined {
   return parseCheckboxes(state).find((row) => row.slug === stage)?.state;
 }
 
+// Whether the stage's latest review lists a finding as New or still open
+// (Unresolved). A review that finished after the person's reply brings such a
+// finding to them at the gate, so that reply stands for nothing it lists: the
+// recovery pass's note (reviewVerdictStep) and an approval naming the reply
+// (gateShownToNamedReply) read this one rule. An unknown stage counts as one.
+export function reviewHasUnseenFinding(pd: string, slug: string): boolean {
+  const reviewed = loadStageGraphAll().find((stage) => stage.slug === slug);
+  return reviewed === undefined || readReviewArtifactContexts(pd, reviewed).some((context) =>
+    context.findings.some((finding) => finding.status === "New" || finding.status === "Unresolved"));
+}
+
 // The agent's next step after a stage's verdict is recorded (#2400). The
 // verdict used to come back with no step, so an agent that took it as the end
 // of the work ended its turn before the approval gate, and on a host that
@@ -3962,11 +3971,8 @@ export function reviewVerdictStep(
   // another chat is not named: the agent here never saw its words. A pass with
   // a finding they have not seen (a NOT-READY one, or a READY one with a minor
   // point) brings it to them at the gate, with the brief.
-  const reviewed = loadStageGraphAll().find((stage) => stage.slug === flags.stage);
-  const unseen = () => reviewed === undefined || readReviewArtifactContexts(pd, reviewed).some((context) =>
-    context.findings.some((finding) => finding.status === "New" || finding.status === "Unresolved"));
   if (request.recovery && box === "awaiting-approval" && verdict === "READY" &&
-    personRepliedSinceGateShown(pd, { stage: flags.stage }) === true && !unseen()) {
+    personRepliedSinceGateShown(pd, { stage: flags.stage }) === true && !reviewHasUnseenFinding(pd, flags.stage)) {
     const replies = personsGateReply(pd, resolveInvokingSessionId(pd), flags.stage).replies;
     if (replies.length > 0) {
       const report = `orchestrate report --stage ${quoteCommandArgument(flags.stage)}`;
@@ -4112,7 +4118,7 @@ function handleReview(args: string[]): void {
         refuseReview(
           `Cannot record review for "${flags.stage}" unit "${flags.unit}": no authoritative ` +
             "unit DAG exists and no matching active or merged Bolt attempt was found. Run " +
-            `\`aidlc-bolt.ts start --name "${flags.unit}" --batch 1\` before retrying this ` +
+            `\`${aidlcToolInvocation("bolt")} start --name "${flags.unit}" --batch 1\` before retrying this ` +
             "per-unit review, or remove --unit and record a stage-level no-DAG review.",
         );
       }
@@ -4834,10 +4840,10 @@ function handleReview(args: string[]): void {
           return;
         }
         // A pending request whose outputs or source changed before its verdict
-        // can never finish: a retry re-dispatches the old bytes, and a verdict
-        // cannot bind to them. A new request at the same pass replaces it (and a
-        // replacement interrupted in turn is replaced the same way), so an
-        // interrupted review never leaves the stage with no way to be reviewed.
+        // is not retried: a retry re-dispatches the old bytes. A new request at
+        // the same pass replaces it (and a replacement interrupted in turn is
+        // replaced the same way), so an interrupted review never leaves the
+        // stage with no way to be reviewed.
         const replaceIteration = pendingStatus?.replaceable ? pendingStatus.iteration : null;
         if (replaceIteration !== null) {
           if (iteration !== replaceIteration) {
@@ -5075,7 +5081,13 @@ function handleReview(args: string[]): void {
         reviewFile ?? "the review file this request opened",
         recordVerdict,
         dispatchAgent,
-        [...(otherWork.length > 0 ? [otherWorkNote(otherWork, "review")] : []), ...(planChange === null ? [] : [planChange])],
+        [
+          // The request that made the review file's folder says so where it
+          // hands over the path; no persona or protocol repeats it.
+          ...(reviewFile === null ? [] : [`Your review file is ${reviewFile} (its folder already exists).`]),
+          ...(otherWork.length > 0 ? [otherWorkNote(otherWork, "review")] : []),
+          ...(planChange === null ? [] : [planChange]),
+        ],
       ),
       ...(retried ? { retry: "pending-request" } : {}),
       ...(upgraded ? { upgrade: "legacy-request" } : {}),
@@ -5506,7 +5518,16 @@ function handleReview(args: string[]): void {
               "request with --retry-pending before recording the verdict.",
           );
         }
-        const sourceMoved = !sameWorkspaceSource(requestBinding.sourceFingerprint, sourceFingerprint);
+        let sourceMoved = !sameWorkspaceSource(requestBinding.sourceFingerprint, sourceFingerprint);
+        // Under strict, what moved is read against the listing the request kept
+        // (reviewedSourceMoved): a file Git ignores and HEAD does not track, such
+        // as a test run's output, is not a change to the reviewed source.
+        let requestedListing: string | undefined;
+        if (sourceMoved && !changesAccepted && sourceState !== null) {
+          const requested = readWorkspaceSourceSnapshot(pd, flags.stage as string, requestBinding.sourceFingerprint as string);
+          ({ moved: sourceMoved, listing: requestedListing } =
+            reviewedSourceMoved(pd, flags.stage as string, requested, sourceState, intent, space));
+        }
         if (sourceMoved && !changesAccepted) {
           refuseReview(
             `Refusing REVIEW_COMPLETED for "${flags.stage}": workspace source changed after ` +
@@ -5520,13 +5541,14 @@ function handleReview(args: string[]): void {
         fields["Request Source Fingerprint"] = sourceFingerprint;
         fields["Source Fingerprint"] = sourceFingerprint;
         // The listing the reviewer saw, so the completion can tell an AI-DLC
-        // update after the review from a change to source. Only when the source
-        // did not move during the review: a move kept under relaxed or off is
-        // still said at the gate. Without it the completion compares
-        // fingerprints, so a failed write never fails the verdict.
+        // update after the review from a change to source; under strict, the
+        // request's when only files Git ignores moved. None when the source
+        // moved otherwise: a move kept under relaxed or off is still said at
+        // the gate. Without it the completion compares fingerprints, so a
+        // failed write never fails the verdict.
         if (sourceState !== null && !sourceMoved) {
           try {
-            fields["Source Listing"] = writeBaselineSourceSnapshot(pd, flags.stage as string, sourceState.listing, intent, space);
+            fields["Source Listing"] = requestedListing ?? writeBaselineSourceSnapshot(pd, flags.stage as string, sourceState.listing, intent, space);
           } catch {
             // Left out: fingerprints decide.
           }
@@ -5716,7 +5738,7 @@ function handleReview(args: string[]): void {
       // (codeGenerationApprovalArtifacts), which covers a worker checkout whose
       // meta does not validate. A person's own Unit worktree records it.
       const reviewedContract = flags.stage === "code-generation" && swarmWorkerWorktreeMeta(pd) === null
-        ? reviewedTestingContract(pd)
+        ? reviewedTestingContract(pd, flags.unit ?? null)
         : null;
       if (reviewedContract !== null) fields[REVIEW_TESTING_CONTRACT_FIELD] = reviewedContract;
       recordPath = slot.recordRelative;

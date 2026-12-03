@@ -66,6 +66,8 @@ import {
 } from "./aidlc-distribution.ts";
 import {
   aidlcInvocation,
+  bunLaunchFor,
+  copyLaunchPrefix,
   discoverProjectHarnesses,
   inHostShell,
   kiroTreeLayout,
@@ -85,6 +87,7 @@ import { cmdScriptLaunch, isCmdScript, pathEntries, resolveExecutableOnPath } fr
 import { personaTwinRels } from "./aidlc-plugin.ts";
 import { readBoundedRegularFile } from "./aidlc-inline-context.ts";
 import { KIRO_IDE_STEERING } from "./aidlc-includes.ts";
+import { sameDirectory } from "./aidlc-lib.ts";
 import {
   HARNESS_PRODUCT_NAMES,
   isModelHarness,
@@ -223,7 +226,17 @@ export type ConfigDiagnosticOverrides = {
 function invocationForHarness(harnessDir: string): string {
   return aidlcInvocation() === "aidlc"
     ? "aidlc"
-    : `bun ${harnessDir}/tools/aidlc.ts`;
+    : `${bunLaunchFor(harnessDir)} ${harnessDir}/tools/aidlc.ts`;
+}
+
+// The fixes doctor and config print are written for the project folder ("run
+// `aidlc config`", "move the file", git commands), so a run from another folder
+// names that folder once, above them. It states the fact only: a fix's own
+// words say where it runs (one runs git outside the project).
+export function otherFolderLine(projectDir: string, command: "doctor" | "config"): string | null {
+  if (sameDirectory(projectDir, process.cwd())) return null;
+  const folder = resolve(projectDir).replace(/\p{Cc}/gu, "?");
+  return `Project folder for this report: ${folder} (not the folder you ran ${command} from).`;
 }
 
 // The one command that rebuilds a missing workspace shell: an explicit
@@ -2264,14 +2277,14 @@ export function flagIssues(
         issues.push({
           id: "flag-claude-default-scope-drift",
           message: `${path} does not carry the recorded default scope ${record.defaultScope}`,
-          remediation: "Run aidlc config flags again to reapply the recorded default scope.",
+          remediation: `Run ${invocationForHarness(harnessDir)} config flags again to reapply the recorded default scope.`,
         });
       }
     } catch (error) {
       issues.push({
         id: "flag-claude-settings-unreadable",
         message: error instanceof Error ? error.message : String(error),
-        remediation: "Restore .claude/settings.json, then rerun aidlc config flags.",
+        remediation: `Restore .claude/settings.json, then rerun ${invocationForHarness(harnessDir)} config flags.`,
       });
     }
   }
@@ -2348,15 +2361,19 @@ export function completionInstruction(
   harnessDir: string,
   shell: Exclude<CompletionShell, "none">,
 ): string {
-  const usesBun = runtimeCommandFiles(projectDir, harnessDir).some((file) => {
-    if (file.replaceAll("\\", "/").includes("/skills/")) return false;
+  // The tree's files name its launch, with a copy launch's two Bun options or (an older tree) without.
+  const launches = runtimeCommandFiles(projectDir, harnessDir).flatMap((file) => {
+    if (file.replaceAll("\\", "/").includes("/skills/")) return [];
     try {
-      return readFileSync(file, "utf-8").includes(`bun ${harnessDir}/tools/aidlc.ts`);
+      const text = readFileSync(file, "utf-8");
+      const flagged = `${copyLaunchPrefix(harnessDir)} ${harnessDir}/tools/aidlc.ts`;
+      if (text.includes(flagged)) return [flagged];
+      return text.includes(`bun ${harnessDir}/tools/aidlc.ts`) ? [`bun ${harnessDir}/tools/aidlc.ts`] : [];
     } catch {
-      return false;
+      return [];
     }
   });
-  const invoke = usesBun ? `bun ${harnessDir}/tools/aidlc.ts` : "aidlc";
+  const invoke = launches[0] ?? "aidlc";
   if (shell === "fish") {
     return `${invoke} system completions fish | source`;
   }
@@ -2452,7 +2469,7 @@ export function projectChoiceIssues(
       issues.push({
         id: "project-plugin-unknown",
         message: `Recorded plugin ${plugin} is not installed`,
-        remediation: "Install the plugin or rerun aidlc config project with the installed plugin set.",
+        remediation: `Install the plugin or rerun ${invocationForHarness(harnessDir)} config project with the installed plugin set.`,
       });
     }
   }
@@ -2472,7 +2489,7 @@ export function projectChoiceIssues(
       issues.push({
         id: "project-mcp-unreadable",
         message: `${path} is malformed`,
-        remediation: "Repair .mcp.json, then rerun aidlc config project.",
+        remediation: `Repair .mcp.json, then rerun ${invocationForHarness(harnessDir)} config project.`,
       });
       return issues;
     }
@@ -2484,7 +2501,7 @@ export function projectChoiceIssues(
     issues.push({
       id: "project-mcp-defaults-drift",
       message: "Recorded MCP consent is defaults, but one or more shipped MCP entries are absent",
-      remediation: "Run aidlc config project --mcp defaults to reapply consented entries.",
+      remediation: `Run ${invocationForHarness(harnessDir)} config project --mcp defaults to reapply consented entries.`,
     });
   }
   if (
@@ -2495,7 +2512,7 @@ export function projectChoiceIssues(
     issues.push({
       id: "project-mcp-none-drift",
       message: "Recorded MCP consent is none, but shipped MCP entries remain",
-      remediation: "Run aidlc config project --mcp none to remove framework-owned MCP entries.",
+      remediation: `Run ${invocationForHarness(harnessDir)} config project --mcp none to remove framework-owned MCP entries.`,
     });
   }
   return issues;
@@ -2512,7 +2529,7 @@ export function providerSurfaceIssues(
     issues.push({
       id,
       message,
-      remediation: `Run aidlc config providers again to reapply the recorded answer to ${file}.`,
+      remediation: `Run ${invocationForHarness(harnessDir)} config providers again to reapply the recorded answer to ${file}.`,
     });
   };
   const warning = (id: string, message: string, remediation: string): void => {
@@ -2645,7 +2662,7 @@ export function providerSurfaceIssues(
     issues.push({
       id: "provider-surface-unreadable",
       message: error instanceof Error ? error.message : String(error),
-      remediation: "Restore the selected harness configuration files, then rerun aidlc config providers.",
+      remediation: `Restore the selected harness configuration files, then rerun ${invocationForHarness(harnessDir)} config providers.`,
     });
   }
   return issues;
@@ -3206,10 +3223,13 @@ export type ConfigOutstandingAction = {
 };
 
 // Codex runs a project's hooks only once the person trusts them inside Codex,
-// the same step the hooks-off stop and doctor name. AI-DLC's own trust review
-// is a different thing, so this step never points at it.
+// and it asks for that itself at every start until they do. Config runs
+// outside a chat, so it names that start; inside a chat that passed the
+// question, the hooks-off stop and doctor name /hooks (harness/codex/manifest.ts).
+// AI-DLC's own trust review is a different thing, so this step never points at it.
 export const CODEX_HOOK_TRUST_UNMET = "Codex has not trusted this project's hooks yet";
-export const CODEX_HOOK_TRUST_STEP = "in Codex, type /hooks, press t to trust all, then press Esc";
+export const CODEX_HOOK_TRUST_STEP =
+  "start Codex in the project folder and choose Trust all and continue when it asks about hooks";
 const CODEX_HOOK_TRUST_IDS = new Set(["codex-hook-trust-missing", "codex-hook-trust-incomplete"]);
 
 /** Codex's own hook-trust step for an issue it alone can fix, else null. */
@@ -3976,7 +3996,7 @@ export function vscodeWorkspaceRequestCapDoctorCheck(
       pass: false,
       severity: "warn",
       label: `${label} ${where} has no settings, so a window opened from it uses your user setting or VS Code's default of 50`,
-      fix: `run aidlc system workspace-sync, which adds "settings": { "${VSCODE_REQUEST_CAP_KEY}": 200 } to ${where}, or add it yourself; ${REQUEST_CAP_PAUSES}`,
+      fix: `run ${invocationForHarness(selected.harnessDir)} system workspace-sync, which adds "settings": { "${VSCODE_REQUEST_CAP_KEY}": 200 } to ${where}, or add it yourself; ${REQUEST_CAP_PAUSES}`,
     };
   }
   if (settings === null || typeof settings !== "object" || Array.isArray(settings)) {

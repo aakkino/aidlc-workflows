@@ -21,6 +21,7 @@ import {
 import { homedir, platform, tmpdir } from "node:os";
 import { delimiter, join, posix, resolve } from "node:path";
 import { parse as parseToml } from "smol-toml";
+import { withCopyLaunchOptions } from "../harness/copy-launch.ts";
 import { cleanupTestProject, createOrchestrationTestProject, REPO_ROOT } from "../harness/fixtures.ts";
 import { appendAuditEntry } from "../../core/tools/aidlc-audit.ts";
 import { sha256Bytes } from "../../core/tools/aidlc-distribution.ts";
@@ -1101,7 +1102,7 @@ describe("t294 runtime diagnostics", () => {
     // A file written before this release: workspace-sync adds the key.
     const older = check(workspace());
     expect(older).toEqual(expect.objectContaining({ pass: false, severity: "warn" }));
-    expect(older?.fix).toContain("run aidlc system workspace-sync");
+    expect(older?.fix).toContain("run bun .aidlc/tools/aidlc.ts system workspace-sync");
     // A settings object without the key is the team's choice.
     expect(check(workspace({ "editor.tabSize": 2 }))?.pass).toBe(true);
     // A settings member that is not an object is broken, never the team's choice.
@@ -2588,7 +2589,7 @@ describe("t294 trust diagnostics", () => {
       expect(repair).toContain("config --harness claude");
       expect(repair).not.toContain("--force");
       if (source === DIST) {
-        expect(repair).toContain("bun .claude/tools/aidlc.ts config --harness claude --from");
+        expect(repair).toContain(withCopyLaunchOptions("bun .claude/tools/aidlc.ts config --harness claude --from"));
       }
       expect(unwired.failed).toBeGreaterThan(pristine.failed);
       expect(unwired.status).toBe(1);
@@ -2865,14 +2866,17 @@ describe("t294 post-apply outstanding actions", () => {
       "--yes",
     ], project, env);
     expect(applied.status, applied.stdout + applied.stderr).toBe(0);
-    // Codex's hook trust is given inside Codex. The line names that step, the
-    // same one the hooks-off stop and doctor name, never AI-DLC's own review.
+    // Codex's hook trust is given inside Codex, never by AI-DLC's own review.
+    // Config runs outside a chat, and Codex asks for the trust itself at every
+    // start until it is given, so the line names that start. Inside a chat
+    // that passed the question, doctor and the hooks-off stop name /hooks.
     const recovery = (JSON.parse(readFileSync(
       join(DIST_RELEASE, "codex", ".codex", "tools", "data", "harness.json"),
       "utf-8",
     )) as { hookActivation: { recovery: string } }).hookActivation.recovery;
-    const step = "in Codex, type /hooks, press t to trust all, then press Esc";
-    expect(recovery.startsWith(`I${step.slice(1)}.`), recovery).toBe(true);
+    const step = "start Codex in the project folder and choose Trust all and continue when it asks about hooks";
+    expect(recovery.startsWith("In Codex, type /hooks, press t to trust all, then press Esc."), recovery).toBe(true);
+    expect(applied.stdout).not.toContain("/hooks");
     // The list names the config section, never the action's internal id.
     expect(applied.stdout).toContain(
       `\n  trust: Codex has not trusted this project's hooks yet - ${step}`,
@@ -7013,7 +7017,7 @@ process.exit(0);
       "Unmet: provider-claude-project-override - Claude settings still carry the legacy AI-DLC Bedrock defaults",
     );
     expect(show.stdout).toContain(
-      "fix: Run aidlc config providers again to reapply the recorded answer",
+      "fix: Run bun .claude/tools/aidlc.ts config providers again to reapply the recorded answer",
     );
     expect(show.stdout).toContain("Region: not managed by AI-DLC");
     expect(show.stdout).toContain("Profile: not managed by AI-DLC");
@@ -7740,7 +7744,7 @@ process.exit(0);
     expect(runtimeHuman.stdout).not.toContain(runtimeFiles[5]);
     expect(runtimeHuman.stdout).toContain(
       `... and ${runtimeFiles.length - 5} more ` +
-        "(aidlc config runtime --show --json lists all)",
+        "(bun .claude/tools/aidlc.ts config runtime --show --json lists all)",
     );
 
     const dataPath = join(project, ".claude", "tools", "data", "harness.json");
@@ -7858,7 +7862,7 @@ process.exit(0);
     expect(human.stdout).not.toContain(files[5]);
     expect(human.stdout).toContain(
       `... and ${files.length - 5} more ` +
-        "(aidlc config trust --show --json lists all)",
+        "(bun .kiro/tools/aidlc.ts config trust --show --json lists all)",
     );
   }, NATIVE_FIXTURE_SETUP_TIMEOUT_MS);
 

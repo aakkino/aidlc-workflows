@@ -125,15 +125,50 @@ Download and extract a specific release's `aidlc-copy-runtime-X.Y.Z.tar.gz` as d
 [Install and Lifecycle: Copy Channel](../18-install-and-lifecycle.md#copy-channel),
 then set `RUNTIME_ROOT` to the extracted `runtime/` directory.
 
+A project whose step 2 ran on AI-DLC 2.11.1 or later skips step 1: to move it to
+a newer release, set `RUNTIME_ROOT` to that release's extracted `runtime/` and
+run step 2. Running step 1 again replaces the plugin choices and setup answers
+the project recorded, and the setup asks its questions again. Any other copied
+project follows [Copy Channel](../18-install-and-lifecycle.md#copy-channel).
+
 1. Copy the distribution into your project (which must be a **git
    repository** — Codex only discovers a project `.codex/hooks.json` inside
    one):
 
    ```bash
-   cp -r "$RUNTIME_ROOT/codex/.codex/"  your-project/.codex/
+   mkdir -p your-project/.codex/before-aidlc
+   # The copy replaces .codex/config.toml, hooks.json and rules/default.rules; keep the project's own first.
+   if [ -f your-project/.codex/config.toml ]; then
+     cp your-project/.codex/config.toml your-project/.codex/before-aidlc/config.toml
+   fi
+   for f in hooks.json rules/default.rules; do
+     if [ -f "your-project/.codex/$f" ] && [ ! -f "your-project/.codex/before-aidlc/$(basename "$f")" ]; then
+       cp "your-project/.codex/$f" "your-project/.codex/before-aidlc/$(basename "$f")"
+     fi
+   done
+   cp -R "$RUNTIME_ROOT/codex/.codex/." your-project/.codex/
+   if [ -f your-project/.codex/before-aidlc/config.toml ]; then
+     cp your-project/.codex/before-aidlc/config.toml your-project/.codex/config.toml
+   fi
    cp -R "$RUNTIME_ROOT/codex/.agents/." your-project/.agents/
    cp -r "$RUNTIME_ROOT/codex/aidlc/"   your-project/aidlc/      # the workspace shell (spaces/default/memory) — a sibling of .codex/, not inside it
    ```
+
+   The copy replaces `.codex/config.toml`, `.codex/hooks.json` and
+   `.codex/rules/default.rules`, so the block first saves the project's own in
+   `.codex/before-aidlc/` (inside `.codex/`, so a project that keeps `.codex/` out
+   of git keeps the copies out too; a `hooks.json` or `default.rules` saved by an
+   earlier run is kept, so a re-copy never writes over it), then puts its
+   `config.toml` back: step 2 adds AI-DLC's settings to it and keeps yours. `hooks.json` and `default.rules` are
+   AI-DLC's in a Codex project (step 2 stops with a conflict while either differs
+   from the shipped one), so if the saved copies held hooks or rules of your own,
+   move them: Codex also runs the hooks in `~/.codex/hooks.json` and in `[hooks]`
+   tables of `.codex/config.toml` (it warns at startup when one folder has both),
+   and reads the rules in `.codex/rules/` and `~/.codex/rules/`, so a file of
+   another name there, such as `.codex/rules/project.rules`, keeps yours. On a
+   fresh install there is nothing to save. The `cp -R <src>/. <dst>/` form then copies the
+   folder's contents whether `your-project/.codex` exists or not, on Linux, macOS
+   and Git Bash alike.
 
    The `aidlc/` directory is the workspace shell — it ships the pre-built
    `aidlc/spaces/default/memory/` method tree the engine reads. It is a

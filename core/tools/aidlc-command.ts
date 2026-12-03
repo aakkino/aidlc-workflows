@@ -7,7 +7,7 @@ import {
   fixLabel,
   heading,
 } from "./aidlc-color.ts";
-import { aidlcInvocation } from "./aidlc-runtime-paths.ts";
+import { aidlcInvocation, bunLaunchFor } from "./aidlc-runtime-paths.ts";
 
 export const ROUTE_NAMESPACE_DECLARATIONS = {
   public: { trustedPrefix: false },
@@ -376,7 +376,7 @@ function missingDispatcherWorkspaceName(
   return {
     kind: "error",
     noun,
-    message: `Usage: aidlc ${usage}`,
+    message: `Usage: ${aidlcInvocation()} engine ${usage}`,
   };
 }
 
@@ -530,7 +530,7 @@ export function parseDispatcherPluginCommand(
 ): DispatcherPluginCommand {
   if (args[0] !== "plugin") return { kind: "not-plugin" };
   const verb = args[1];
-  if (verb === "help" || verb === "-h" || verb === "--help") {
+  if (verb === undefined || verb === "help" || verb === "-h" || verb === "--help") {
     return { kind: "help" };
   }
   const target = verb === "select"
@@ -547,10 +547,9 @@ export function parseDispatcherPluginCommand(
   if (target !== undefined) {
     return { kind: "run", argv: [target, ...args.slice(2)] };
   }
-  const detail = verb ? `unknown verb '${verb}'` : "missing verb";
   return {
     kind: "error",
-    message: `aidlc: ${detail} for noun 'plugin'; try 'aidlc help --all'`,
+    message: `\`${aidlcInvocation()} engine plugin ${verb}\` is not a plugin command; the plugin commands are select, list, sync, validate and build`,
   };
 }
 
@@ -808,7 +807,7 @@ export function readTerminalLine(
 // was projected for (native `aidlc`, or the copy channel's bun dispatcher).
 export function projectInvocationTokens(text: string, harnessDir: string): string {
   const invoke = aidlcInvocation();
-  const toolPrefix = invoke === "aidlc" ? `${TRUSTED_COMMAND_PREFIX} ` : `bun ${harnessDir}/tools/`;
+  const toolPrefix = invoke === "aidlc" ? `${TRUSTED_COMMAND_PREFIX} ` : `${bunLaunchFor(harnessDir)} ${harnessDir}/tools/`;
   // Token names are assembled, not written whole: the packager would otherwise
   // project the literals in this file's own source.
   const token = (name: string): string => `{{${name}}}`;

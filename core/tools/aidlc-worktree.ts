@@ -13,7 +13,7 @@
 // through matching provenance; new worktrees never use legacy names.
 // Nested checkouts are refused; external linked worktrees remain supported.
 
-import { gitSubmoduleNames } from "./aidlc-git.ts";
+import { gitSubmoduleNames, inProject, projectInRepo } from "./aidlc-git.ts";
 import { type SpawnSyncReturns, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -79,11 +79,11 @@ import {
   workspaceSourceFailureSuffix,
   recordedSourceListingUnderCurrentBoundary,
   sameWorkspaceSource,
-  workspaceSourceFingerprint,
   workspaceSourceExclusionPathspecs,
   workspaceSourcePathIsExcluded,
   unmergedRootSettingsNotices,
   workspaceSourceState,
+  readWorkspaceSourceSnapshot,
   worktreePath,
   writeBaselineSourceSnapshot,
   worktreesDir,
@@ -97,7 +97,7 @@ import {
 import { afterApprovedSkeleton, autonomyGrantedOnRecord } from "./aidlc-construction-checkpoints.ts";
 import { quoted } from "./aidlc-brought-files.ts";
 import { mainCheckoutChangeStep } from "./aidlc-message-store.ts";
-import { swarmSourceChanged, swarmSourceChangedSince } from "./aidlc-swarm-source.ts";
+import { reviewedSourceMoved, swarmSourceChanged, swarmSourceChangedSince } from "./aidlc-swarm-source.ts";
 import { aidlcDispatcherInvocation } from "./aidlc-runtime-paths.ts";
 import { captureCodeGenerationDiscardApproval } from "./aidlc-testing-posture.ts";
 
@@ -145,13 +145,24 @@ const RECOVERY_FLAGS: Record<string, readonly string[]> = {
   info: ["slug", "intent", "space", "project-dir"],
 };
 
-function validateRecoveryFlags(args: string[], valid: readonly string[]): void {
+// The verb is the one word these commands take. Any other word is refused: a
+// stamp or a day count whose flag name was dropped would otherwise leave purge
+// deleting every parked attempt and restore taking the newest.
+function validateRecoveryFlags(args: string[], valid: readonly string[], verb: string): void {
   const seen = new Set<string>();
+  const validFlags = valid.map((flag) => `--${flag}`).join(", ");
+  let verbRead = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (!arg.startsWith("--")) continue;
+    if (!arg.startsWith("--")) {
+      if (!verbRead) {
+        verbRead = true;
+        continue;
+      }
+      error(`worktree ${verb} does not take "${arg}". Valid flags: ${validFlags}`);
+    }
     const name = arg.slice(2);
-    if (!valid.includes(name)) error(`Unknown flag ${arg}. Valid flags: ${valid.map((flag) => `--${flag}`).join(", ")}`);
+    if (!valid.includes(name)) error(`Unknown flag ${arg}. Valid flags: ${validFlags}`);
     if (seen.has(name)) error(`Duplicate flag ${arg}.`);
     seen.add(name);
     if (name === "raw") continue;
@@ -186,7 +197,7 @@ interface GitResult {
   error?: string;
 }
 
-// Every Git call this tool makes carries GIT_PLATFORM_ARGS (see aidlc-lib).
+// Every Git call runGit makes carries GIT_PLATFORM_ARGS (see aidlc-lib).
 function runGit(args: string[], cwd?: string, env?: NodeJS.ProcessEnv): GitResult {
   const r = spawnSync("git", [...GIT_PLATFORM_ARGS, ...args], {
     cwd,
@@ -1923,7 +1934,7 @@ function convergedSourceRecord(
       slug,
       `refusing to merge: this convergence was finalized with source freshness bypassed; ` +
         `retry this merge with AIDLC_SKIP_SOURCE_FRESHNESS=1, or run ` +
-        `'aidlc-worktree discard --slug ${slug}' and redo the unit from prepare through review/finalize`,
+        `'${aidlcDispatcherInvocation("worktree discard")} --slug ${slug}' and redo the unit from prepare through review/finalize`,
     );
   }
   if (process.env.AIDLC_SKIP_SOURCE_FRESHNESS === "1") return null;
@@ -1966,8 +1977,11 @@ function assertConvergedSourceUnchanged(
   record: ConvergedSourceRecord | null,
 ): string | null {
   if (!record || record.kind === "bypass") return null;
-  const current = workspaceSourceFingerprint(wtPath);
-  if (current === null || !sameWorkspaceSource(record.fingerprint, current)) {
+  const current = workspaceSourceState(wtPath);
+  // What finalize took as no change (files Git ignores and HEAD does not track
+  // since the review this row binds) is none here either.
+  if (current === null || (!sameWorkspaceSource(record.fingerprint, current.fingerprint) &&
+    reviewedSourceMoved(wtPath, record.stage, readWorkspaceSourceSnapshot(wtPath, record.stage, record.fingerprint), current).moved)) {
     errorWithSlug(
       slug,
       `refusing to merge: the worktree source no longer matches the state this unit ` +
@@ -3480,14 +3494,14 @@ export function stagedLandingClashFiles(projectDir: string, units: readonly stri
       const staged = (retainedSourceRefs(cwd, identity) ?? []).some(({ oid }) =>
         stagedLandingOf(cwd, "squash", oid) || stagedLandingOf(cwd, "merge", oid));
       if (!staged) continue;
-      const prefix = runGit(["rev-parse", "--show-prefix"], cwd);
-      if (!prefix.ok) continue;
-      const under = prefix.stdout.trim();
+      const at = projectInRepo(cwd);
+      if (at === null) continue;
       const unmerged = listConflictFiles(cwd);
       const combined = combinedSinceMerge(cwd);
       const toCommit = unmerged.length > 0 || combined.length > 0 ? [] : gitPaths(cwd, ["--cached"]) ?? [];
       for (const path of [...unmerged, ...combined, ...toCommit]) {
-        if (path.startsWith(under)) files.add(`${repo === null ? "" : `${repo}/`}${path.slice(under.length)}`);
+        const inside = inProject(at.prefix, path);
+        if (inside !== null) files.add(`${repo === null ? "" : `${repo}/`}${inside}`);
       }
     } catch {
       // No landing of this Unit's to finish.
@@ -4633,7 +4647,7 @@ export function main(argv: string[]): void {
 
   try {
     const validFlags = RECOVERY_FLAGS[subcommand];
-    if (validFlags) validateRecoveryFlags(rawArgs, validFlags);
+    if (validFlags) validateRecoveryFlags(rawArgs, validFlags, subcommand);
     switch (subcommand) {
       case "create":
         handleCreate(filteredArgs.slice(1));

@@ -65,6 +65,7 @@ import {
   createTestProject,
   seededRecordDir,
 } from "../harness/fixtures.ts";
+import { withCopyLaunchOptions } from "../harness/copy-launch.ts";
 import {
   adaptLegacyResult,
   isRecoveryBypass,
@@ -437,7 +438,7 @@ describe("t243 doctor --export diagnostic exporter (#575)", () => {
 
   // validate-state beats only before a compaction on Claude Code; the audit
   // hook beats on every call.
-  test("2j: a hook that fires only at compaction does not read frozen while another hook beat after the latest work", () => {
+  test("2j: a hook that fires only at compaction does not read frozen while another hook beat within the day before the latest work", () => {
     const proj = freshProject();
     const record = seedIdleIntentBeats(proj);
     const health = join(record, ".aidlc-engine", "hooks-health");
@@ -937,7 +938,7 @@ describe("t243 doctor --export diagnostic exporter (#575)", () => {
     expect(plain.status).toBe(0);
     const plainDir = JSON.parse((plain.stdout ?? "").trim());
     expect(plainDir.kind).toBe("print");
-    expect(plainDir.message).toContain("bun .claude/tools/aidlc.ts doctor");
+    expect(plainDir.message).toContain(withCopyLaunchOptions("bun .claude/tools/aidlc.ts doctor"));
     expect(plainDir.message).not.toContain("--export");
   });
 

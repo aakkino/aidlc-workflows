@@ -24,8 +24,10 @@ import {
   errorMessage,
   REQUEST_TEXT_DIR,
 } from "./aidlc-lib.ts";
-import { committedRecordIgnoreConflicts } from "./aidlc-gitignore.ts";
-import { aidlcToolInvocation } from "./aidlc-runtime-paths.ts";
+import { inProject, projectInRepo } from "./aidlc-git.ts";
+import type { ProjectionDescriptor } from "./aidlc-distribution.ts";
+import { committedRecordIgnoreConflicts, untrackedSetupLine } from "./aidlc-gitignore.ts";
+import { aidlcInvocation, aidlcToolInvocation, discoverProjectHarnesses } from "./aidlc-runtime-paths.ts";
 import {
   parseWorkspaceManifest,
   WORKSPACE_GITIGNORE_GATE_BEGIN as GATE_BEGIN,
@@ -43,24 +45,28 @@ export interface DoctorCheck {
 }
 
 // The name earlier releases of the Kiro CLI (V2) hook adapter
-// (harness/kiro/hooks/aidlc-kiro-adapter.ts, forwardingLatchPath) wrote its
-// forwarding latch under; it now writes inside the git-ignored sessions
-// folder, so a file here is one left behind, which a project may have
-// committed.
+// (harness/kiro/hooks/aidlc-kiro-adapter.ts) wrote its forwarding latch
+// under; it writes none here any more, so a file here is one left behind,
+// which a project may have committed.
 const FORWARDING_LATCH = "aidlc/.aidlc-forwarding-latch";
 
 /**
  * Workspace-manifest health rows for `/aidlc --doctor` (all advisory).
  *
- * W1, the request folder and forwarding latch (W1c) and record visibility run
- * in any git workspace; W2/W3 run only when a repos.json manifest is present at
- * the workspace root (the declared multi-repo signal). A single-repo
- * install or a bare test fixture has no repos.json, so W2/W3 skip silently and
- * no manifest-specific rows are added.
+ * W1, the setup git does not track (W1s), the request folder and forwarding
+ * latch (W1c) and record visibility run in any git workspace; W2/W3 run only
+ * when a repos.json manifest is present at the workspace root (the declared
+ * multi-repo signal). A single-repo install or a bare test fixture has no
+ * repos.json, so W2/W3 skip silently and no manifest-specific rows are added.
  */
 export function workspaceManifestChecks(projectDir: string): DoctorCheck[] {
   const results: DoctorCheck[] = [];
-  const syncCmd = aidlcToolInvocation("workspace-sync");
+  // The sync is a system command, so a native install names its system route;
+  // a Bun tree names the tool file, which runs with no `aidlc` command.
+  const invoke = aidlcInvocation();
+  const syncCmd = invoke.startsWith("bun ")
+    ? aidlcToolInvocation("workspace-sync")
+    : `${invoke} system workspace-sync`;
 
   // W1c first - Files that hold the person's words and that git can see (the
   // request folder, the forwarding latch an earlier Kiro CLI (V2) release
@@ -176,6 +182,29 @@ export function workspaceManifestChecks(projectDir: string): DoctorCheck[] {
     ...(latch.blocksCommit ? ["forwarding latch"] : []),
   ].join(" and ");
 
+  // W1s - The note config says once, on the run that first writes a harness's
+  // setup into a git clone, stands here for as long as it holds: the helper's
+  // own line, read from each installed harness's description of its folders.
+  // None while a held-words row blocks a commit: the line can name aidlc/
+  // whole, which would take those words in.
+  const setupLines: string[] = [];
+  try {
+    for (const harness of blockers === "" ? discoverProjectHarnesses(projectDir) : []) {
+      try {
+        const descriptor = JSON.parse(
+          readFileSync(join(harness.root, "tools", "data", "aidlc-projection.json"), "utf-8"),
+        ) as ProjectionDescriptor | null;
+        if (descriptor?.harnessDir !== harness.harnessDir || typeof descriptor.productName !== "string") continue;
+        const line = untrackedSetupLine(projectDir, descriptor);
+        if (line) setupLines.push(line);
+      } catch {
+        // An unreadable description names nothing for that harness.
+      }
+    }
+  } catch {
+    // A project folder that cannot be listed gets no setup row.
+  }
+
   // W1 - Uncommitted records. Any git workspace: surface uncommitted changes
   // under aidlc/ so the shared records get committed and pushed to teammates.
   // Reports a passing row outside a git repo (smoke / fresh fixtures).
@@ -218,7 +247,7 @@ export function workspaceManifestChecks(projectDir: string): DoctorCheck[] {
         if (!AUDIT_LOG_PATH.test(change.path)) return true;
         // Porcelain paths start at the repository root, which may sit above
         // the project folder.
-        prefix ??= new TextDecoder().decode(git(["rev-parse", "--show-prefix"]).stdout).replace(/\r?\n$/, "");
+        prefix ??= projectInRepo(projectDir)?.prefix ?? "";
         return !onlyDoctorRunRows(projectDir, prefix, change, git);
       });
       if (dirty.length === 0) {
@@ -236,7 +265,10 @@ export function workspaceManifestChecks(projectDir: string): DoctorCheck[] {
             `Workspace records: ${dirty.length} uncommitted change(s) under aidlc/ (advisory - the shared records travel by git; ` +
             (blockers !== ""
               ? `commit & push them so teammates get them once the ${blockers} steps below are done)`
-              : "commit & push so teammates get them: `git add aidlc/ && git commit && git push`)"),
+              // `git add aidlc/` alone would leave out the setup a W1s row names.
+              : setupLines.length > 0
+              ? "commit & push so teammates get them)"
+              : "commit & push so teammates get them: `git add aidlc/`, `git commit`, `git push`)"),
           ...(blockers !== "" ? { fix: `do the ${blockers} steps below first; then this row names the commit` } : {}),
         });
       }
@@ -244,6 +276,7 @@ export function workspaceManifestChecks(projectDir: string): DoctorCheck[] {
   } catch (e) {
     results.push({ pass: true, label: `Workspace records: check skipped (advisory) - ${errorMessage(e)}` });
   }
+  for (const label of setupLines) results.push({ pass: false, severity: "warn", label });
   for (const row of [request.row, latch.row]) if (row) results.push(row);
 
   // W1b - A later user ignore rule can hide records even after config succeeded.
@@ -379,9 +412,10 @@ function onlyDoctorRunRows(
   change: { status: string; path: string },
   git: GitRun,
 ): boolean {
-  if ((change.status !== " M" && change.status !== "??") || !change.path.startsWith(prefix)) return false;
+  const own = inProject(prefix, change.path);
+  if ((change.status !== " M" && change.status !== "??") || own === null) return false;
   try {
-    const file = join(projectDir, ...change.path.slice(prefix.length).split("/"));
+    const file = join(projectDir, ...own.split("/"));
     if (!lstatSync(file).isFile()) return false;
     let committed = "";
     if (change.status === " M") {

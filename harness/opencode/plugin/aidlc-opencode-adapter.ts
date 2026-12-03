@@ -57,11 +57,14 @@
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 // emit.ts points this at the projected .aidlc/tools/ copy.
 import { windowsScriptLaunch } from "../../../core/tools/aidlc-executable-path.ts";
 import { patchTargets } from "../../../core/hooks/review-freeze-command.ts";
+// The plugin sync's own reading of its record and of a file's fingerprint.
+import { PLUGIN_OWNERSHIP_FILE, parseOwnership } from "../../../core/tools/aidlc-plugin-rules.ts";
+import { recordedDigestMatches } from "../../../core/tools/aidlc-review-manifest.ts";
 
 const PROJECTED_INVOKE = "{{INVOKE}}";
 const TRUSTED_NAMESPACE = "{{TRUSTED_NAMESPACE}}";
@@ -71,6 +74,18 @@ const PROJECTED_TRUSTED_NAMESPACE = TRUSTED_NAMESPACE.startsWith("{{")
 const DEFAULT_AIDLC_COMMAND = PROJECTED_INVOKE.startsWith("{{")
   ? ["bun", ".aidlc/tools/aidlc.ts", PROJECTED_TRUSTED_NAMESPACE]
   : [...PROJECTED_INVOKE.trim().split(/\s+/), PROJECTED_TRUSTED_NAMESPACE];
+// The copy launch's Bun options between `bun` and the dispatcher, as the packager
+// spells this tree's launch (copyLaunchPrefix in aidlc-runtime-paths.ts, which
+// this plugin does not load: it runs inside opencode, and loads leaf modules only).
+const LAUNCH_OPTIONS = DEFAULT_AIDLC_COMMAND.slice(1, -2);
+const literalPattern = (word: string): string => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const LAUNCH_OPTIONS_TEXT = LAUNCH_OPTIONS.length === 0
+  ? ""
+  : `(?:${LAUNCH_OPTIONS.map(literalPattern).join("[ \\t]+")}[ \\t]+)?`;
+// Where a command's script word is: after `bun` and the launch options when it carries them.
+function scriptWordIndex(words: readonly string[]): number {
+  return LAUNCH_OPTIONS.length > 0 && LAUNCH_OPTIONS.every((word, i) => words[1 + i] === word) ? 1 + LAUNCH_OPTIONS.length : 1;
+}
 
 function runCoreHook(
   hookFile: string,
@@ -196,7 +211,7 @@ export type PluginInput = {
   platform?: NodeJS.Platform;
 };
 
-const AIDLC_BUN_PREFIX = /^bun[ \t]+\.aidlc\/(?:tools|hooks)\//;
+const AIDLC_BUN_PREFIX = new RegExp(`^bun[ \\t]+${LAUNCH_OPTIONS_TEXT}\\.aidlc/(?:tools|hooks)/`);
 const AIDLC_ENTRYPOINT = /^\.aidlc\/(tools|hooks)\/([A-Za-z0-9][A-Za-z0-9._-]*\.ts)$/;
 
 // emit.ts replaces the empty array with every packaged .aidlc/{tools,hooks}/*.ts
@@ -207,8 +222,44 @@ const shippedAidlcEntrypoints: ReadonlySet<string> = new Set<string>(
 );
 
 const PROJECTED_BUN_TOOLS = DEFAULT_AIDLC_COMMAND[0] === "bun"
-  ? (DEFAULT_AIDLC_COMMAND[1] ?? "").replace(/aidlc\.ts$/, "")
+  ? (DEFAULT_AIDLC_COMMAND.at(-2) ?? "").replace(/aidlc\.ts$/, "")
   : null;
+
+const PROJECTED_HARNESS_DIR = PROJECTED_BUN_TOOLS?.split("/")[0] ?? null;
+
+// "changed" carries the plugin whose record lists the file.
+type PluginSyncEntry = "written" | "unrecorded" | { changed: string };
+
+// Whether an entrypoint is a file a plugin sync installed and nobody changed
+// since, decided as the sync decides it: any record that lists the path with a
+// digest naming the file admits it; a listed file that cannot be read is not
+// installed.
+function pluginSyncEntry(
+  projectDir: string,
+  entrypoint: string,
+): PluginSyncEntry {
+  if (PROJECTED_HARNESS_DIR === null) return "unrecorded";
+  const recordedPath = `${PROJECTED_HARNESS_DIR}/${entrypoint}`;
+  const dataDir = join(projectDir, PROJECTED_HARNESS_DIR, "tools", "data");
+  const listed: Array<{ plugin: string; sha256: string }> = [];
+  try {
+    for (const name of readdirSync(dataDir)) {
+      const key = name.match(PLUGIN_OWNERSHIP_FILE)?.[1];
+      const record = key === undefined ? null : parseOwnership(join(dataDir, name));
+      if (record === null || record.name !== key) continue;
+      for (const file of record.files) {
+        if (file.path === recordedPath) listed.push({ plugin: record.name, sha256: file.sha256 });
+      }
+    }
+    if (listed.length === 0) return "unrecorded";
+    const target = join(projectDir, PROJECTED_HARNESS_DIR, entrypoint);
+    return listed.some((entry) => recordedDigestMatches(target, entry.sha256))
+      ? "written"
+      : { changed: listed[0].plugin };
+  } catch {
+    return "unrecorded";
+  }
+}
 
 // opencode runs bash-tool commands with its `shell` setting, else /bin/sh on
 // POSIX and COMSPEC (cmd.exe) on Windows. The boundary reads a command the way
@@ -395,7 +446,7 @@ const REQUEST_FILE_STEP =
   `${REQUEST_FILE} in this project, and run the same command with --request-file ${REQUEST_FILE} ` +
   "in place of the request's words. AI-DLC reads the file and removes it.";
 const NEXT_COMMAND = new RegExp(
-  `^(?:aidlc|bun[ \\t]+\\.aidlc/tools/aidlc\\.ts)[ \\t]+${PROJECTED_TRUSTED_NAMESPACE}[ \\t]+orchestrate[ \\t]+next(?:[ \\t]|$)`,
+  `^(?:aidlc|bun[ \\t]+${LAUNCH_OPTIONS_TEXT}\\.aidlc/tools/aidlc\\.ts)[ \\t]+${PROJECTED_TRUSTED_NAMESPACE}[ \\t]+orchestrate[ \\t]+next(?:[ \\t]|$)`,
 );
 const CMD_REQUEST_REFUSAL =
   `A line break or a %NAME% or !NAME! pair cannot reach AI-DLC through cmd.exe. ${REQUEST_FILE_STEP}`;
@@ -444,6 +495,7 @@ function aidlcBashBoundaryViolation(
   command: string,
   allowedEntrypoints: ReadonlySet<string> = shippedAidlcEntrypoints,
   dialect: ShellDialect = "posix",
+  projectDir: string | null = null,
 ): string | null {
   if (/^aidlc(?:[ \t]|$)/.test(command)) {
     if (dialect === "strict") return UNKNOWN_SHELL;
@@ -466,19 +518,30 @@ function aidlcBashBoundaryViolation(
   if (!AIDLC_BUN_PREFIX.test(command)) return null;
   if (dialect === "strict") return UNKNOWN_SHELL;
   const words = directShellWords(command, dialect);
-  const target = words?.[1]?.match(AIDLC_ENTRYPOINT);
-  if (
-    words?.[0] === "bun" &&
-    target &&
-    allowedEntrypoints.has(`${target[1]}/${target[2]}`)
-  ) {
-    return null;
+  const target = words?.[words === null ? 1 : scriptWordIndex(words)]?.match(AIDLC_ENTRYPOINT);
+  if (words?.[0] === "bun" && target) {
+    const entrypoint = `${target[1]}/${target[2]}`;
+    if (allowedEntrypoints.has(entrypoint)) return null;
+    if (projectDir !== null) {
+      const synced = pluginSyncEntry(projectDir, entrypoint);
+      if (synced === "written") return null;
+      // opencode keeps no list of plugins, so the sync is told the plugin's
+      // folder, in the placeholder syncCommand prints when it has none.
+      const sync = (plugin: string) =>
+        `\`${DEFAULT_AIDLC_COMMAND.join(" ")} plugin sync --plugin-root <${plugin}'s folder>\``;
+      return synced === "unrecorded"
+        ? `.aidlc/${entrypoint} is not an installed AI-DLC or plugin file, so it was not run. ` +
+            `Run a shipped tool, or run ${sync("plugin")} to install the plugin's tools.`
+        : `.aidlc/${entrypoint} has changed since the plugin sync installed it, so it was not run. ` +
+            `To keep the change, move the file somewhere else, then run ${sync(synced.changed)} again; ` +
+            "it puts the plugin's own version back.";
+    }
   }
   if (words === null && dialect === "cmd" && NEXT_COMMAND.test(command) && cmdCannotCarry(command)) {
     return CMD_REQUEST_REFUSAL;
   }
   return (
-    "AIDLC bash permission allows one direct invocation of a shipped tool or hook only. " +
+    "AIDLC bash permission allows one direct invocation of an .aidlc tool or hook only. " +
     "Use an unchanged .aidlc entrypoint without chaining, redirection, expansion, or command substitution."
   );
 }
@@ -832,7 +895,8 @@ async function createV1Adapter({
               };
             };
             if (parsed.hookSpecificOutput?.updatedInput) {
-              output.args = parsed.hookSpecificOutput.updatedInput;
+              // opencode runs the tool with the object it handed over, not a new one put in output.args.
+              Object.assign(args, parsed.hookSpecificOutput.updatedInput);
             }
           } catch {
             throw new Error(
@@ -848,7 +912,12 @@ async function createV1Adapter({
           : null;
       if (input.tool === "bash") {
         const command = (args.command as string) ?? "";
-        const violation = aidlcBashBoundaryViolation(command, aidlcEntrypoints, await currentShellDialect());
+        const violation = aidlcBashBoundaryViolation(
+          command,
+          aidlcEntrypoints,
+          await currentShellDialect(),
+          directory,
+        );
         if (violation) throw new Error(violation);
         // State-transition guard, parallel to the Claude/Kiro/Codex PreToolUse
         // wiring: runtime integrity, and a named worker's lifecycle and routing
