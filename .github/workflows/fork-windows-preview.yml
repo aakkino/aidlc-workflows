@@ -1,0 +1,166 @@
+# Fork 专属轻量 Windows Preview 发版工作流
+# 仅在 windows-latest 上构建原生二进制、生成发布清单与官方 SLSA provenance 签名并发布 prerelease。
+# 不修改上游 preview-release.yml，便于后续随时移除或同步上游。
+name: Fork Windows Preview Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: fork-windows-preview
+  cancel-in-progress: false
+
+jobs:
+  windows-preview:
+    name: Build, Attest & Publish (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+
+      - name: Validate preview source
+        id: validate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF -ne 'refs/heads/main') {
+            throw "Fork Windows Preview Release 仅允许在 refs/heads/main 上运行，当前为: $env:GITHUB_REF"
+          }
+          git fetch --no-tags origin main
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $headSha = (git rev-parse 'HEAD^{commit}').Trim()
+          if ($headSha -ne $env:GITHUB_SHA) {
+            throw "HEAD ($headSha) 与 GITHUB_SHA ($env:GITHUB_SHA) 不一致"
+          }
+          git merge-base --is-ancestor $headSha origin/main
+          if ($LASTEXITCODE -ne 0) {
+            throw "提交 $headSha 不在 origin/main 历史上"
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "sha=$headSha"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Plan preview publication
+        id: plan
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTHORIZED_SHA: ${{ steps.validate.outputs.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $planPath = Join-Path $env:RUNNER_TEMP 'aidlc-preview-plan.json'
+          bun scripts/plan-preview-release.ts `
+            --repository $env:GITHUB_REPOSITORY `
+            --source-repository $env:GITHUB_REPOSITORY `
+            --source-digest $env:AUTHORIZED_SHA `
+            --output $planPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install dependencies
+        if: ${{ steps.plan.outputs.skip != 'true' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          bun install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows binary and stage release
+        if: ${{ steps.plan.outputs.skip != 'true' }}
+        shell: pwsh
+        env:
+          AIDLC_BUILD_VERSION: ${{ steps.plan.outputs.preview_version }}
+          AIDLC_RELEASE_SOURCE_DIGEST: ${{ steps.validate.outputs.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          bun scripts/package.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          bun scripts/package.ts --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          bun scripts/build-binaries.ts --target bun-windows-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          bun scripts/package-release.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify staged release checksums
+        if: ${{ steps.plan.outputs.skip != 'true' }}
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $releaseRoot = (Resolve-Path './build/release').Path
+          $manifest = Get-Content -Raw -LiteralPath (Join-Path $releaseRoot 'version.json') | ConvertFrom-Json
+          if ("v$($manifest.version)" -ne $env:RELEASE_TAG) {
+            throw "version.json 版本 (v$($manifest.version)) 与计划标签 ($env:RELEASE_TAG) 不一致"
+          }
+          Get-Content -LiteralPath (Join-Path $releaseRoot 'checksums.txt') | ForEach-Object {
+            if ($_ -notmatch '^([a-f0-9]{64})  ([A-Za-z0-9][A-Za-z0-9._-]*)$') {
+              throw "checksums.txt 行格式异常: $_"
+            }
+            $assetPath = Join-Path $releaseRoot $Matches[2]
+            if (-not (Test-Path -LiteralPath $assetPath -PathType Leaf)) {
+              throw "缺少校验文件: $($Matches[2])"
+            }
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $assetPath).Hash.ToLowerInvariant()
+            if ($actual -ne $Matches[1]) {
+              throw "SHA-256 校验失败: $($Matches[2])"
+            }
+          }
+          Write-Host "已校验 build/release 全部产物与 SHA-256 摘要，版本: $($manifest.version)"
+
+      - name: Attest staged release assets
+        if: ${{ steps.plan.outputs.skip != 'true' }}
+        id: provenance
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: build/release/*
+
+      - name: Stage offline provenance bundle
+        if: ${{ steps.plan.outputs.skip != 'true' }}
+        shell: pwsh
+        env:
+          ATTESTATION_BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:ATTESTATION_BUNDLE -or -not (Test-Path -LiteralPath $env:ATTESTATION_BUNDLE -PathType Leaf)) {
+            throw "未找到 provenance bundle 文件: $env:ATTESTATION_BUNDLE"
+          }
+          Copy-Item -LiteralPath $env:ATTESTATION_BUNDLE -Destination './build/release/aidlc-release.intoto.jsonl' -Force
+
+      - name: Publish Windows Preview GitHub Release
+        if: ${{ steps.plan.outputs.skip != 'true' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.plan.outputs.tag }}
+          PREVIEW_VERSION: ${{ steps.plan.outputs.preview_version }}
+          AUTHORIZED_SHA: ${{ steps.validate.outputs.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $assets = @(Get-ChildItem -LiteralPath './build/release' -File | Sort-Object Name | ForEach-Object { $_.FullName })
+          if ($assets.Count -eq 0) {
+            throw 'build/release 目录为空，无法发布'
+          }
+          $notes = @(
+            "Fork Windows-only preview release built from commit $($env:AUTHORIZED_SHA)."
+            ""
+            'Includes signed SLSA provenance bundle (aidlc-release.intoto.jsonl) for scripts/install.ps1 verification.'
+          ) -join "`n"
+          & gh release create $env:RELEASE_TAG @assets `
+            --repo $env:GITHUB_REPOSITORY `
+            --target $env:AUTHORIZED_SHA `
+            --prerelease `
+            --title "AI-DLC $($env:PREVIEW_VERSION) (Fork Windows Preview)" `
+            --notes $notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "已成功发布 GitHub Prerelease: $env:RELEASE_TAG"
