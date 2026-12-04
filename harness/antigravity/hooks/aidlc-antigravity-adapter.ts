@@ -92,11 +92,15 @@ export function resolveCwd(event: JsonObject): string {
   return normalizeAntigravityProjectDir(DEFAULT_PROJECT_DIR);
 }
 
-export function resolveSessionId(event: JsonObject): string | undefined {
+export function resolveSessionId(
+  event: JsonObject,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
   return (
     asString(event.conversationId) ??
     asString(event.conversation_id) ??
-    asString(event.session_id)
+    asString(event.session_id) ??
+    asString(env.ANTIGRAVITY_CONVERSATION_ID)
   );
 }
 
@@ -378,9 +382,78 @@ export function readLatestTranscriptUserInput(
   return null;
 }
 
-function mintCursorPath(projectDir: string, sessionKey: string): string | null {
+export type MintPayloadSource = "transcript" | "explicit" | "lastUserInput";
+
+export interface MintCursor {
+  version: 1;
+  lastTurnKey: string;
+  source?: MintPayloadSource;
+  hasStepAnchor?: boolean;
+  promptHash?: string;
+  lastInvocationNum?: number | null;
+}
+
+export interface ResolvedMintPayload {
+  prompt: string;
+  promptHash: string;
+  turnKey: string | null;
+  source: MintPayloadSource | null;
+  invocationNum: number | null;
+  hasStepAnchor: boolean;
+  transcriptPath: string | null;
+  shouldMint: boolean;
+}
+
+export function resolveTranscriptPath(
+  event: JsonObject,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const direct = asString(event.transcriptPath) ?? asString(event.transcript_path);
+  if (direct) return direct;
+  const appDataDir = asString(env.ANTIGRAVITY_APP_DATA_DIR);
+  const conversationId = resolveSessionId(event, env);
+  if (!appDataDir || !conversationId) return null;
+  const logsDir = join(appDataDir, "brain", conversationId, ".system_generated", "logs");
+  for (const file of ["transcript_full.jsonl", "transcript.jsonl"]) {
+    const candidate = join(logsDir, file);
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+export function resolveMintSessionKey(
+  event: JsonObject,
+  resolvedTranscriptPath: string | null = null,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const transcriptKey =
+    resolvedTranscriptPath ??
+    asString(event.transcriptPath) ??
+    asString(event.transcript_path);
+  return (
+    resolveSessionId(event, env) ??
+    (transcriptKey ? resolve(transcriptKey) : undefined) ??
+    "default"
+  );
+}
+
+// 游标与新版引擎 sessionsDir 对齐，统一落在 aidlc/.aidlc-engine/sessions/，
+// 避免写在旧目录 aidlc/.aidlc-sessions/ 时被核心引擎 ensureWorkspaceEngineFolder() 搬走导致去重失效。
+export function mintCursorPath(projectDir: string, sessionKey: string): string | null {
   if (!sessionKey) return null;
   // 遵守 self-gate：仅在项目已存在 aidlc/ 目录时持久化去重游标，避免污染无关仓库
+  if (!existsSync(join(projectDir, "aidlc"))) return null;
+  return join(
+    projectDir,
+    "aidlc",
+    ".aidlc-engine",
+    "sessions",
+    `antigravity-mint-${sha256Hex(sessionKey).slice(0, 16)}.json`,
+  );
+}
+
+function legacyMintCursorPath(projectDir: string, sessionKey: string): string | null {
+  if (!sessionKey) return null;
   if (!existsSync(join(projectDir, "aidlc"))) return null;
   return join(
     projectDir,
@@ -390,99 +463,239 @@ function mintCursorPath(projectDir: string, sessionKey: string): string | null {
   );
 }
 
-function readLastMintedTurnKey(cursorPath: string | null): string | null {
+function readMintCursor(cursorPath: string | null): MintCursor | null {
   if (!cursorPath || !existsSync(cursorPath)) return null;
   try {
     const parsed = asObject(JSON.parse(readFileSync(cursorPath, "utf-8")));
-    return parsed.version === 1 && typeof parsed.lastTurnKey === "string"
-      ? parsed.lastTurnKey
-      : null;
+    if (parsed.version !== 1 || typeof parsed.lastTurnKey !== "string") {
+      return null;
+    }
+    const rawSource = asString(parsed.source);
+    const source: MintPayloadSource | undefined =
+      rawSource === "transcript" ||
+      rawSource === "explicit" ||
+      rawSource === "lastUserInput"
+        ? rawSource
+        : undefined;
+    const hasStepAnchor =
+      typeof parsed.hasStepAnchor === "boolean"
+        ? parsed.hasStepAnchor
+        : source === "transcript"
+        ? true
+        : undefined;
+    const promptHash = asString(parsed.promptHash);
+    const lastInvocationNum =
+      typeof parsed.lastInvocationNum === "number" &&
+      Number.isFinite(parsed.lastInvocationNum)
+        ? parsed.lastInvocationNum
+        : null;
+    return {
+      version: 1,
+      lastTurnKey: parsed.lastTurnKey,
+      ...(source ? { source } : {}),
+      ...(hasStepAnchor !== undefined ? { hasStepAnchor } : {}),
+      ...(promptHash ? { promptHash } : {}),
+      ...(lastInvocationNum !== null ? { lastInvocationNum } : {}),
+    };
   } catch {
     return null;
   }
 }
 
-function writeLastMintedTurnKey(cursorPath: string | null, turnKey: string): void {
+function writeMintCursor(
+  projectDir: string,
+  cursorPath: string | null,
+  cursor: MintCursor,
+): void {
   if (!cursorPath) return;
   try {
+    const engineDir = join(projectDir, "aidlc", ".aidlc-engine");
+    mkdirSync(engineDir, { recursive: true });
+    try {
+      // 与 ensureWorkspaceEngineFolder() 保持一致，首次创建 .aidlc-engine/ 时写入忽略规则
+      writeFileSync(join(engineDir, ".gitignore"), "*\n", { flag: "wx" });
+    } catch {
+      // .gitignore 已存在
+    }
     mkdirSync(dirname(cursorPath), { recursive: true });
-    writeFileSync(
-      cursorPath,
-      `${JSON.stringify({ version: 1, lastTurnKey: turnKey })}\n`,
-      "utf-8",
-    );
+    writeFileSync(cursorPath, `${JSON.stringify(cursor)}\n`, "utf-8");
   } catch {
     // 持久化失败保持 fail-open，绝不阻断人类回合
   }
 }
 
-function clearMintCursor(projectDir: string, event: JsonObject): void {
-  const sessionKey =
-    resolveSessionId(event) ??
-    asString(event.transcriptPath) ??
-    asString(event.transcript_path) ??
-    "";
+function clearMintCursor(
+  projectDir: string,
+  event: JsonObject,
+  options: { onlyWithoutStepAnchor?: boolean } = {},
+): void {
+  const tp = resolveTranscriptPath(event);
+  const sessionKey = resolveMintSessionKey(event, tp);
   const cursorPath = mintCursorPath(projectDir, sessionKey);
-  if (!cursorPath) return;
-  try {
-    rmSync(cursorPath, { force: true });
-  } catch {
-    // best-effort 清理
+  if (cursorPath) {
+    if (options.onlyWithoutStepAnchor) {
+      const existing = readMintCursor(cursorPath);
+      if (existing?.hasStepAnchor === false) {
+        try {
+          rmSync(cursorPath, { force: true });
+        } catch {
+          // best-effort 清理
+        }
+      }
+      return;
+    }
+    try {
+      rmSync(cursorPath, { force: true });
+    } catch {
+      // best-effort 清理
+    }
+  }
+  // 顺手清理旧路径可能残留的游标文件
+  const legacyPath = legacyMintCursorPath(projectDir, sessionKey);
+  if (legacyPath) {
+    try {
+      rmSync(legacyPath, { force: true });
+    } catch {
+      // best-effort 清理
+    }
   }
 }
 
-function resolveMintPayload(event: JsonObject): {
-  prompt: string;
-  turnKey: string | null;
-  shouldMint: boolean;
-} {
-  const explicitPrompt =
+export function isDuplicateMintTurn(
+  previous: MintCursor | null,
+  resolved: ResolvedMintPayload,
+): boolean {
+  if (!previous || resolved.turnKey === null) return false;
+  if (previous.lastTurnKey === resolved.turnKey) {
+    if (resolved.hasStepAnchor) return true;
+    // 无步骤锚点时，若 invocationNum 回绕变小（例如新一轮从 1 重新开始），视为新人类回合
+    if (
+      resolved.invocationNum !== null &&
+      typeof previous.lastInvocationNum === "number" &&
+      resolved.invocationNum < previous.lastInvocationNum
+    ) {
+      return false;
+    }
+    return true;
+  }
+  // 同一回合内首次触发尚未刷盘 transcript、后续回环读到同一文本的 transcript 时，升级游标且不重复录入
+  if (
+    previous.hasStepAnchor === false &&
+    resolved.hasStepAnchor &&
+    previous.promptHash !== undefined &&
+    previous.promptHash === resolved.promptHash
+  ) {
+    if (
+      resolved.invocationNum !== null &&
+      typeof previous.lastInvocationNum === "number" &&
+      resolved.invocationNum < previous.lastInvocationNum
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+export function resolveMintPayload(
+  event: JsonObject,
+  env: NodeJS.ProcessEnv = process.env,
+): ResolvedMintPayload {
+  const invocationNum =
+    typeof event.invocationNum === "number" && Number.isFinite(event.invocationNum)
+      ? event.invocationNum
+      : null;
+  const initialNumSteps =
+    typeof event.initialNumSteps === "number" && Number.isFinite(event.initialNumSteps)
+      ? event.initialNumSteps
+      : null;
+
+  const explicitRaw =
     asString(event.prompt) ??
     asString(event.user_message) ??
     asString(event.message);
-  if (explicitPrompt) {
-    const prompt = extractUserPromptText(explicitPrompt);
-    const invocationNum =
-      typeof event.invocationNum === "number" ? event.invocationNum : null;
-    // 显式传入 prompt 时默认直接录入；若来自 PreInvocation 续跑（invocationNum > 1），
-    // 则生成内容指纹参与去重
-    const turnKey =
-      invocationNum !== null
-        ? sha256Hex(
-            JSON.stringify({
-              source: "explicit",
-              promptHash: sha256Hex(prompt),
-            }),
-          )
-        : null;
-    return { prompt, turnKey, shouldMint: prompt.length > 0 };
+  const explicitPrompt = explicitRaw ? extractUserPromptText(explicitRaw) : "";
+
+  const tp = resolveTranscriptPath(event, env);
+  const latest = tp ? readLatestTranscriptUserInput(tp) : null;
+
+  // 优先用 transcript 最新真实用户输入锚定（step_index / lineIndex + created_at + promptHash），
+  // 除非显式传入了与 transcript 不同的更新文本（transcript 尚未刷盘）。
+  if (
+    latest &&
+    latest.prompt.length > 0 &&
+    (!explicitPrompt || explicitPrompt === latest.prompt)
+  ) {
+    return {
+      prompt: latest.prompt,
+      promptHash: sha256Hex(latest.prompt),
+      turnKey: latest.turnKey,
+      source: "transcript",
+      invocationNum,
+      hasStepAnchor: true,
+      transcriptPath: tp,
+      shouldMint: true,
+    };
   }
 
-  const tp = asString(event.transcriptPath) ?? asString(event.transcript_path);
-  if (tp) {
-    const latest = readLatestTranscriptUserInput(tp);
-    if (latest) {
-      return {
-        prompt: latest.prompt,
-        turnKey: latest.turnKey,
-        shouldMint: latest.prompt.length > 0,
-      };
-    }
+  if (explicitPrompt) {
+    const promptHash = sha256Hex(explicitPrompt);
+    const hasStepAnchor = initialNumSteps !== null;
+    const turnKey = sha256Hex(
+      JSON.stringify(
+        hasStepAnchor
+          ? { source: "explicit", initialNumSteps, promptHash }
+          : { source: "explicit", promptHash },
+      ),
+    );
+    return {
+      prompt: explicitPrompt,
+      promptHash,
+      turnKey,
+      source: "explicit",
+      invocationNum,
+      hasStepAnchor,
+      transcriptPath: tp,
+      shouldMint: true,
+    };
   }
 
   const lastUserInput = asString(event.lastUserInput);
   if (lastUserInput) {
     const prompt = extractUserPromptText(lastUserInput);
-    const turnKey = sha256Hex(
-      JSON.stringify({
+    if (prompt.length > 0) {
+      const promptHash = sha256Hex(prompt);
+      const hasStepAnchor = initialNumSteps !== null;
+      const turnKey = sha256Hex(
+        JSON.stringify(
+          hasStepAnchor
+            ? { source: "lastUserInput", initialNumSteps, promptHash }
+            : { source: "lastUserInput", promptHash },
+        ),
+      );
+      return {
+        prompt,
+        promptHash,
+        turnKey,
         source: "lastUserInput",
-        promptHash: sha256Hex(prompt),
-      }),
-    );
-    return { prompt, turnKey, shouldMint: prompt.length > 0 };
+        invocationNum,
+        hasStepAnchor,
+        transcriptPath: tp,
+        shouldMint: true,
+      };
+    }
   }
 
-  return { prompt: "", turnKey: null, shouldMint: false };
+  return {
+    prompt: "",
+    promptHash: "",
+    turnKey: null,
+    source: null,
+    invocationNum,
+    hasStepAnchor: false,
+    transcriptPath: tp,
+    shouldMint: false,
+  };
 }
 
 function injectSystemMessage(message: string): string {
@@ -631,17 +844,30 @@ export function dispatchSubcommand(
       if (!resolved.shouldMint) {
         return { stdout: "{}", exitCode: 0 };
       }
-      const sessionKey =
-        resolveSessionId(event) ??
-        asString(event.transcriptPath) ??
-        asString(event.transcript_path) ??
-        "";
+      const sessionKey = resolveMintSessionKey(event, resolved.transcriptPath);
       const cursorPath = mintCursorPath(projectDir, sessionKey);
-      if (
-        resolved.turnKey !== null &&
-        readLastMintedTurnKey(cursorPath) === resolved.turnKey
-      ) {
-        // 同一次人类发言在工具调用返回或 Stop 续跑触发的 PreInvocation 中不重复录入
+      const previous = readMintCursor(cursorPath);
+      if (isDuplicateMintTurn(previous, resolved)) {
+        // 同一次人类发言在工具调用返回或 Stop 续跑触发的 PreInvocation 中不重复录入；
+        // 若拿到更高 invocationNum 或升级为带步骤锚点的游标，顺带刷新元数据以支持后续新回合识别。
+        if (
+          resolved.turnKey !== null &&
+          ((resolved.hasStepAnchor && previous?.hasStepAnchor === false) ||
+            (resolved.invocationNum !== null &&
+              (typeof previous?.lastInvocationNum !== "number" ||
+                resolved.invocationNum > previous.lastInvocationNum)))
+        ) {
+          writeMintCursor(projectDir, cursorPath, {
+            version: 1,
+            lastTurnKey: resolved.turnKey,
+            ...(resolved.source ? { source: resolved.source } : {}),
+            hasStepAnchor: resolved.hasStepAnchor,
+            promptHash: resolved.promptHash,
+            ...(resolved.invocationNum !== null
+              ? { lastInvocationNum: resolved.invocationNum }
+              : {}),
+          });
+        }
         return { stdout: "{}", exitCode: 0 };
       }
       const input = {
@@ -654,7 +880,16 @@ export function dispatchSubcommand(
         projectDir,
       );
       if (res.code === 0 && resolved.turnKey !== null) {
-        writeLastMintedTurnKey(cursorPath, resolved.turnKey);
+        writeMintCursor(projectDir, cursorPath, {
+          version: 1,
+          lastTurnKey: resolved.turnKey,
+          ...(resolved.source ? { source: resolved.source } : {}),
+          hasStepAnchor: resolved.hasStepAnchor,
+          promptHash: resolved.promptHash,
+          ...(resolved.invocationNum !== null
+            ? { lastInvocationNum: resolved.invocationNum }
+            : {}),
+        });
       }
       return { stdout: "{}", exitCode: 0 };
     }
@@ -771,6 +1006,7 @@ export function dispatchSubcommand(
       );
       const trimmed = res.stdout.trim();
       if (!trimmed) {
+        clearMintCursor(projectDir, event, { onlyWithoutStepAnchor: true });
         return {
           stdout: JSON.stringify({ decision: "allow" }),
           exitCode: 0,
@@ -790,6 +1026,8 @@ export function dispatchSubcommand(
       } catch {
         // Fall through to allow on unparseable output.
       }
+      // 放行结束本轮人类回合时清理无步骤锚点的游标，防止下一轮同文回复（如连续两次 "Approve"）被误判重复
+      clearMintCursor(projectDir, event, { onlyWithoutStepAnchor: true });
       return {
         stdout: JSON.stringify({ decision: "allow" }),
         exitCode: 0,
