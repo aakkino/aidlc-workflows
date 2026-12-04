@@ -235,6 +235,7 @@ describe("t-engine-from-code-repo: the compiled engine", () => {
     ], { encoding: "utf-8", timeout: remainingOperationTimeoutMs(NATIVE_STARTUP_TIMEOUT_MS) });
     expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
     cpSync(join(REPO_ROOT, "dist-release", "claude"), join(scratch, "runtime", "claude"), { recursive: true });
+    cpSync(join(REPO_ROOT, "dist-release", "antigravity"), join(scratch, "runtime", "antigravity"), { recursive: true });
   }, NATIVE_FIXTURE_SETUP_TIMEOUT_MS);
 
   test("a decision the native engine records from a code repo of the workspace lands in the workspace", () => {
@@ -257,6 +258,26 @@ describe("t-engine-from-code-repo: the compiled engine", () => {
     expect(r.status, r.out).toBe(0);
     expect(recorded(svc)).toBe(true);
     expect(recorded(hub)).toBe(false);
+  });
+
+  test("Antigravity adapter run from inside .agent resolves the enclosing project", () => {
+    const proj = createTestProject();
+    made.push(proj);
+    seedWorkspaceShell(proj);
+    seedAidlcMemory(proj);
+    cpSync(join(REPO_ROOT, "dist-release", "antigravity", ".agent"), join(proj, ".agent"), { recursive: true });
+    const r = spawnSync(binary, ["engine", "adapter", "antigravity", "guards"], {
+      cwd: join(proj, ".agent"),
+      env: agentEnv(),
+      input: JSON.stringify({
+        cwd: join(proj, ".agent"),
+        toolCall: { name: "read_file", args: { Path: join(proj, ".agent", "hooks.json") } },
+      }),
+      encoding: "utf-8",
+      timeout: remainingOperationTimeoutMs(NATIVE_STARTUP_TIMEOUT_MS),
+    });
+    expect(r.status, `${r.stdout}\n${r.stderr}`).toBe(0);
+    expect(JSON.parse(r.stdout.trim())).toEqual({ decision: "allow" });
   });
 });
 

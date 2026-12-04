@@ -1743,6 +1743,121 @@ describe("t121 aidlc-continue-workflow hook — forwarding-loop enforcement (mig
     expect(stopped.out).toBe("");
   }, 30000);
 
+  test("(a2) oversize error with growing byte counts deduplicates to a single block", () => {
+    const proj = makeProject();
+    seedActive(proj, "requirements-analysis");
+    const payload = '{"session_id":"error-oversize-dedupe","stop_hook_active":false}';
+    const first = runHook(
+      proj,
+      payload,
+      "error",
+      "",
+      "",
+      "requirements-analysis",
+      "",
+      false,
+      {
+        MOCK_MESSAGE:
+          'AI-DLC could not send its next step for "requirements-analysis": it is 77758 bytes, over its 28672-byte limit for one instruction. Largest field: "kept_replies" (71200 bytes, 92%).',
+      },
+    );
+    const second = runHook(
+      proj,
+      '{"session_id":"error-oversize-dedupe","stop_hook_active":true}',
+      "error",
+      "",
+      "",
+      "requirements-analysis",
+      "",
+      false,
+      {
+        MOCK_MESSAGE:
+          'AI-DLC could not send its next step for "requirements-analysis": it is 83693 bytes, over its 28672-byte limit for one instruction. Largest field: "kept_replies" (77135 bytes, 92%).',
+      },
+    );
+    const third = runHook(
+      proj,
+      '{"session_id":"error-oversize-dedupe","stop_hook_active":true}',
+      "error",
+      "",
+      "",
+      "requirements-analysis",
+      "",
+      false,
+      {
+        MOCK_MESSAGE:
+          'AI-DLC could not send its next step for "requirements-analysis": it is 101498 bytes, over its 28672-byte limit for one instruction. Largest field: "kept_replies" (94940 bytes, 94%).',
+      },
+    );
+    expect((JSON.parse(first.out) as { decision?: string }).decision).toBe("block");
+    expect(second.out).toBe("");
+    expect(third.out).toBe("");
+  }, 30000);
+
+  test("(a2) consecutive distinct error directives under stop_hook_active=true release after cap", () => {
+    const proj = makeProject();
+    seedActive(proj, "requirements-analysis");
+    const first = runHook(
+      proj,
+      '{"session_id":"error-streak-cap","stop_hook_active":false}',
+      "error",
+      "",
+      "",
+      "requirements-analysis",
+      "",
+      false,
+      { MOCK_MESSAGE: "changing error 1" },
+    );
+    const second = runHook(
+      proj,
+      '{"session_id":"error-streak-cap","stop_hook_active":true}',
+      "error",
+      "",
+      "",
+      "requirements-analysis",
+      "",
+      false,
+      { MOCK_MESSAGE: "changing error 2" },
+    );
+    const third = runHook(
+      proj,
+      '{"session_id":"error-streak-cap","stop_hook_active":true}',
+      "error",
+      "",
+      "",
+      "requirements-analysis",
+      "",
+      false,
+      { MOCK_MESSAGE: "changing error 3" },
+    );
+    expect((JSON.parse(first.out) as { decision?: string }).decision).toBe("block");
+    expect((JSON.parse(second.out) as { decision?: string }).decision).toBe("block");
+    expect(third.out).toBe("");
+  }, 30000);
+
+  test("(a2) oversize error yields to pending-question carve-out so human can answer", () => {
+    const proj = makeProject();
+    seedInProgressWithQuestions(proj, {
+      questions: "# Questions\n\n## Q1\nPick one?\n\n[Answer]: \n",
+    });
+    const stopped = runHook(
+      proj,
+      '{"session_id":"error-oversize-pending-q","stop_hook_active":false}',
+      "error",
+      "",
+      "",
+      "requirements-analysis",
+      "",
+      false,
+      {
+        MOCK_MESSAGE:
+          'AI-DLC could not send its next step for "requirements-analysis": it is 77758 bytes, over its 28672-byte limit for one instruction.',
+      },
+    );
+    expect(stopped.rc).toBe(0);
+    expect(stopped.out).toBe("");
+  }, 30000);
+
   test("(a3) unknown engine directive kind fails open", () => {
     const proj = makeProject();
     seedActive(proj, "requirements-analysis");

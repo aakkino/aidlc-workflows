@@ -12008,9 +12008,45 @@ function directiveMaxBytes(): number {
   return directiveLimit().bytes;
 }
 
+interface LargestDirectiveField {
+  field: string;
+  bytes: number;
+  pct: number;
+}
+
+const DIRECTIVE_METADATA_KEYS = new Set([
+  "kind",
+  "stage",
+  "ask_type",
+  "phase",
+  "unit",
+  "part",
+  "parts",
+]);
+
+function largestDirectiveField(
+  directive: object,
+  totalBytes: number,
+): LargestDirectiveField | null {
+  let largest: { field: string; bytes: number } | null = null;
+  for (const [field, value] of Object.entries(directive)) {
+    if (value === undefined || DIRECTIVE_METADATA_KEYS.has(field)) continue;
+    const serialized = JSON.stringify(value);
+    if (serialized === undefined) continue;
+    const fieldBytes = Buffer.byteLength(serialized, "utf-8");
+    if (largest === null || fieldBytes > largest.bytes) {
+      largest = { field, bytes: fieldBytes };
+    }
+  }
+  if (largest === null || largest.bytes < 1024) return null;
+  const pct = totalBytes > 0 ? Math.min(100, Math.round((largest.bytes / totalBytes) * 100)) : 0;
+  return { field: largest.field, bytes: largest.bytes, pct };
+}
+
 /**
  * What the person is told when a step cannot be sent within the limit: the
- * size, the limit (named as the host's only when a harness declares one), and
+ * size, the limit (named as the host's only when a harness declares one),
+ * the largest top-level field contributing to the payload (when present), and
  * what to do about the kind of step it is.
  */
 export function oversizeDirectiveMessage(
@@ -12022,11 +12058,23 @@ export function oversizeDirectiveMessage(
   const over = limit.host === null
     ? `over its ${limit.bytes}-byte limit for one instruction`
     : `and ${limit.host} shows at most ${limit.bytes} bytes of one command result`;
-  return `AI-DLC could not send ${step}: it is ${bytes} bytes, ${over}. ${oversizeAdvice(directive)}`;
+  const largest = largestDirectiveField(directive, bytes);
+  const largestNote = largest === null
+    ? ""
+    : ` Largest field: "${largest.field}" (${largest.bytes} bytes, ${largest.pct}%).`;
+  return `AI-DLC could not send ${step}: it is ${bytes} bytes, ${over}.${largestNote} ${oversizeAdvice(directive, largest)}`;
 }
 
 // What makes each kind of step long, and what the person can change about it.
-function oversizeAdvice(directive: { kind: string; ask_type?: string }): string {
+function oversizeAdvice(
+  directive: { kind: string; ask_type?: string },
+  largest: LargestDirectiveField | null = null,
+): string {
+  if (largest?.field === "kept_replies") {
+    return "It is carrying too many or too large unconsumed human replies for this stage's open questions " +
+      "(for example, repeated prompt recordings or host instruction wrappers). Record the answers to the open " +
+      "questions or clear stale session replies, then ask AI-DLC to continue.";
+  }
   if (["run-stage", "load-steering", "dispatch-subagent"].includes(directive.kind)) {
     return "The usual cause is a long list of knowledge files for this stage's agents, or of warnings about them. " +
       "Configure fewer knowledge files, or fix the ones AI-DLC warned about, then ask AI-DLC to continue.";

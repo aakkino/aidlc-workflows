@@ -305,6 +305,9 @@ const INTERACTIVE_BLOCK_CAP = 2;
 // OPEN (allows the stop).
 const ENGINE_TIMEOUT_MS = DEFAULT_SUBPROCESS_TIMEOUT_MS;
 const ERROR_DIRECTIVE_FINGERPRINT_LIMIT = 32;
+// 同一回合在 stop_hook_active=true 续跑链中最多连续拦截的 error 次数上限，
+// 即使报错文本动态变化导致指纹不同，超过上限后也必须 fail-open 放行。
+const MAX_CONSECUTIVE_ERROR_BLOCKS = 2;
 const STOPPED_ON_A_PROBLEM = "The last AI-DLC step stopped on a problem: ";
 const KNOWN_DIRECTIVE_KINDS = new Set([
   "load-steering",
@@ -415,6 +418,7 @@ interface GuardRecord {
 // Under the record's engine folder: `.aidlc-engine/stop-hook/block-count.json`.
 const GUARD_FILE_NAME = "stop-hook/block-count.json";
 const ERROR_DIRECTIVE_FILE_NAME = "stop-hook/error-directive.json";
+const ERROR_STREAK_FILE_NAME = "stop-hook/error-streak.json";
 
 function guardFilePath(projectDir: string): string {
   return join(stopHookDir(projectDir), "block-count.json");
@@ -482,6 +486,25 @@ function claimErrorDirectiveDelivery(
   }
 }
 
+const OVERSIZE_ERROR_PREFIX_RE =
+  /^AI-DLC could not send (?:its next step for "[^"]+"|its next step): it is \d+ bytes, /;
+
+function isOversizeErrorMessage(message: string): boolean {
+  return OVERSIZE_ERROR_PREFIX_RE.test(message);
+}
+
+// 对超限类报错中的动态字节数与占比做归一化占位，避免载荷随轮次微涨导致
+// 每次算出全新指纹而击穿“只报错一次”的去重保护。
+function normalizeErrorDirectiveMessageForFingerprint(message: string): string {
+  if (!isOversizeErrorMessage(message)) return message;
+  return message
+    .replace(/: it is \d+ bytes,/, ": it is <bytes> bytes,")
+    .replace(
+      /Largest field: "([^"]+)" \(\d+ bytes, \d+%\)/,
+      'Largest field: "$1" (<bytes> bytes, <pct>%)',
+    );
+}
+
 function errorDirectiveFingerprint(
   intentUuid: string | null,
   sessionId: string,
@@ -498,11 +521,99 @@ function errorDirectiveFingerprint(
         // cache-only field (Last Updated, Active Unit) is not a new state.
         state_sha256: stateDigest(stateContent),
         stage,
-        message,
+        message: normalizeErrorDirectiveMessageForFingerprint(message),
       }),
       "utf-8",
     )
     .digest("hex");
+}
+
+interface ErrorStreakRecord {
+  scope: string;
+  count: number;
+}
+
+function errorStreakFilePath(
+  projectDir: string,
+  intent: string | null,
+  space: string,
+): string {
+  return join(
+    stopHookDir(projectDir, intent ?? undefined, space),
+    "error-streak.json",
+  );
+}
+
+function errorStreakScopeKey(
+  intentUuid: string | null,
+  sessionId: string,
+  stateContent: string,
+  stage: string,
+): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        intent_uuid: intentUuid ?? "",
+        session_id: sessionId,
+        state_sha256: stateDigest(stateContent),
+        stage,
+      }),
+      "utf-8",
+    )
+    .digest("hex");
+}
+
+// 追踪同一回合（stop_hook_active=true）内同状态/阶段下的连续 error 拦截次数；
+// 超过硬上限时返回 "capped"，强制 fail-open 放行，防止未知动态错误死循环。
+function claimErrorStreakSlot(
+  projectDir: string,
+  intent: string | null,
+  space: string,
+  scope: string,
+  stopHookActive: boolean,
+): "allow" | "capped" {
+  try {
+    return withAuditLock(projectDir, () => {
+      const path = errorStreakFilePath(projectDir, intent, space);
+      let prior: ErrorStreakRecord | null = null;
+      if (existsSync(path)) {
+        try {
+          const parsed: unknown = JSON.parse(readFileSync(path, "utf-8"));
+          if (
+            parsed !== null &&
+            typeof parsed === "object" &&
+            "scope" in parsed &&
+            typeof parsed.scope === "string" &&
+            "count" in parsed &&
+            typeof parsed.count === "number" &&
+            Number.isInteger(parsed.count) &&
+            parsed.count >= 0
+          ) {
+            prior = { scope: parsed.scope, count: parsed.count };
+          }
+        } catch {
+          prior = null;
+        }
+      }
+      const nextCount = stopHookActive
+        ? (prior !== null && prior.scope === scope ? prior.count + 1 : 2)
+        : 1;
+      if (stopHookActive && nextCount > MAX_CONSECUTIVE_ERROR_BLOCKS) {
+        return "capped";
+      }
+      writeEngineFileNoFollow(
+        projectDir,
+        ERROR_STREAK_FILE_NAME,
+        JSON.stringify({ scope, count: nextCount } satisfies ErrorStreakRecord),
+        intent ?? undefined,
+        space,
+      );
+      return "allow";
+    }, intent ?? undefined, space);
+  } catch {
+    // 持久化失败且处于续跑链时 fail-open 放行，非续跑链允许首次报错
+    return stopHookActive ? "capped" : "allow";
+  }
 }
 
 async function emitErrorDirectiveAudit(
@@ -683,6 +794,7 @@ function decideBlock(
 function resetGuard(projectDir: string): void {
   try {
     writeEngineFileNoFollow(projectDir, GUARD_FILE_NAME, JSON.stringify({ signature: "", count: 0 }));
+    writeEngineFileNoFollow(projectDir, ERROR_STREAK_FILE_NAME, JSON.stringify({ scope: "", count: 0 }));
   } catch {
     // Non-fatal — a stale streak only ever makes us release SOONER, never trap.
   }
@@ -2022,6 +2134,41 @@ if (kind === "error") {
     return allowStop();
   }
   const stage = activeStage ?? currentStageSlug(stateContent);
+  // 若当前已处于等待人类审批、存在未回答问题，或本轮本身为纯对话回合，
+  // 单步超限错误不应截断人类放行路径，直接交还控制权给用户。
+  if (isOversizeErrorMessage(message)) {
+    if (isHumanWaitStop(projectDir, stateContent, activeStage, activeUnit)) {
+      recordHookTrace(
+        projectDir,
+        HOOK_NAME,
+        `oversize error on stage ${stage} while awaiting approval or revision; allowing the stop (human-wait carve-out)`,
+      );
+      return allowStop();
+    }
+    if (isPendingQuestionStop(projectDir, stateContent, activeStage, activeUnit)) {
+      recordHookTrace(
+        projectDir,
+        HOOK_NAME,
+        `oversize error on stage ${stage} while an unanswered question is open; allowing the stop (pending-question carve-out)`,
+      );
+      return allowStop();
+    }
+    const endingTurnForError = isConversationalStop(
+      projectDir,
+      stateContent,
+      transcriptPath,
+      transcriptFormat,
+      copilotSession,
+    );
+    if (endingTurnForError.conversational && !endingTurnForError.helperLeftRunning) {
+      recordHookTrace(
+        projectDir,
+        HOOK_NAME,
+        `oversize error on stage ${stage} during a conversational turn; allowing the stop (conversational carve-out)`,
+      );
+      return allowStop();
+    }
+  }
   let intentUuid: string | null;
   try {
     intentUuid = intentUuidForSelection(projectDir, selection);
@@ -2059,6 +2206,23 @@ if (kind === "error") {
       projectDir,
       HOOK_NAME,
       `error directive ${fingerprint} was already delivered; allowing stop`,
+    );
+    return allowStop();
+  }
+  const streakScope = errorStreakScopeKey(intentUuid, sessionId, stateContent, stage);
+  if (
+    claimErrorStreakSlot(
+      projectDir,
+      selection.intent,
+      selection.space,
+      streakScope,
+      stopHookActive,
+    ) === "capped"
+  ) {
+    recordHookDrop(
+      projectDir,
+      HOOK_NAME,
+      `consecutive error-directive block cap (${MAX_CONSECUTIVE_ERROR_BLOCKS}) reached while stop_hook_active=true; allowing stop`,
     );
     return allowStop();
   }
