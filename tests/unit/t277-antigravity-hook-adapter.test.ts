@@ -5,10 +5,13 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   buildClaudeInput,
+  buildCoreHookEnv,
+  detectCodexSkillCollision,
   extractUserPromptText,
   readLatestTranscriptUserInput,
   resolveCwd,
 } from "../../harness/antigravity/hooks/aidlc-antigravity-adapter.ts";
+import { discoverableRuntimeHarness } from "../../core/tools/aidlc-runtime-paths.ts";
 import {
   createOrchestrationTestProject,
   cleanupTestProject,
@@ -262,6 +265,133 @@ describe("Antigravity adapter mint deduplication (end-to-end)", () => {
     } finally {
       cleanupTestProject(proj);
       rmSync(transcriptDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Antigravity multi-harness isolation and Codex skill collision detection", () => {
+  test("discovers .agent over .codex when Antigravity hostShell env marks are present", () => {
+    const antigravityHarnessJson = join(
+      REPO_ROOT,
+      "dist",
+      "antigravity",
+      ".agent",
+      "tools",
+      "data",
+      "harness.json",
+    );
+    const codexHarnessJson = join(
+      REPO_ROOT,
+      "dist",
+      "codex",
+      ".codex",
+      "tools",
+      "data",
+      "harness.json",
+    );
+    expect(existsSync(antigravityHarnessJson)).toBe(true);
+    expect(existsSync(codexHarnessJson)).toBe(true);
+
+    const parsed = JSON.parse(readFileSync(antigravityHarnessJson, "utf-8")) as {
+      hostShell?: { env?: string[] };
+    };
+    expect(parsed.hostShell?.env).toEqual([
+      "ANTIGRAVITY_AGENT",
+      "ANTIGRAVITY_CONVERSATION_ID",
+    ]);
+
+    const proj = mkdtempSync(join(tmpdir(), "aidlc-ag-coexist-"));
+    try {
+      mkdirSync(join(proj, ".agent", "tools", "data"), { recursive: true });
+      mkdirSync(join(proj, ".codex", "tools", "data"), { recursive: true });
+      writeFileSync(
+        join(proj, ".agent", "tools", "data", "harness.json"),
+        readFileSync(antigravityHarnessJson, "utf-8"),
+      );
+      writeFileSync(
+        join(proj, ".codex", "tools", "data", "harness.json"),
+        readFileSync(codexHarnessJson, "utf-8"),
+      );
+
+      // Antigravity 宿主环境下必须精确命中 .agent，不能回退猜测 .codex
+      expect(
+        discoverableRuntimeHarness(proj, { ANTIGRAVITY_AGENT: "1" }),
+      ).toEqual({ harnessDir: ".agent", guessed: false });
+      expect(
+        discoverableRuntimeHarness(proj, {
+          ANTIGRAVITY_CONVERSATION_ID: "01995000-7a11-7000-8000-00000000a003",
+        }),
+      ).toEqual({ harnessDir: ".agent", guessed: false });
+
+      // Codex 宿主环境下仍精确命中 .codex，互不干扰
+      expect(
+        discoverableRuntimeHarness(proj, { CODEX_THREAD_ID: "01995000-7a11-7000-8000-00000000c001" }),
+      ).toEqual({ harnessDir: ".codex", guessed: false });
+    } finally {
+      rmSync(proj, { recursive: true, force: true });
+    }
+  });
+
+  test("pins AIDLC_HARNESS_DIR and AIDLC_HARNESS_NAME in core hook child env", () => {
+    const env = buildCoreHookEnv("/tmp/sample-project", {
+      PATH: "/usr/bin",
+      AIDLC_HARNESS_DIR: ".codex",
+      AIDLC_HARNESS_NAME: "codex",
+    });
+    expect(env.AIDLC_PROJECT_DIR).toBe("/tmp/sample-project");
+    expect(env.CLAUDE_PROJECT_DIR).toBe("/tmp/sample-project");
+    expect(env.AIDLC_HARNESS_DIR).toBe(".agent");
+    expect(env.AIDLC_HARNESS_NAME).toBe("antigravity");
+  });
+
+  test("warns on session-start only when .agents/skills/aidlc/SKILL.md collides with .agent", () => {
+    expect(existsSync(DIST_ANTIGRAVITY_ADAPTER)).toBe(true);
+    const proj = mkdtempSync(join(tmpdir(), "aidlc-ag-collision-"));
+    try {
+      // 用户自定义的其它 .agents/skills 技能不应触发误报
+      mkdirSync(join(proj, ".agents", "skills", "custom-team-skill"), { recursive: true });
+      writeFileSync(
+        join(proj, ".agents", "skills", "custom-team-skill", "SKILL.md"),
+        "---\nname: custom-team-skill\n---\n",
+      );
+      expect(detectCodexSkillCollision(proj)).toBeNull();
+
+      // 存在 Codex 投影的 .agents/skills/aidlc/SKILL.md 时触发碰撞提示
+      mkdirSync(join(proj, ".agents", "skills", "aidlc"), { recursive: true });
+      mkdirSync(join(proj, ".codex"), { recursive: true });
+      writeFileSync(
+        join(proj, ".agents", "skills", "aidlc", "SKILL.md"),
+        "---\nname: aidlc\n---\n# AI-DLC (Codex CLI harness)\n",
+      );
+      const warning = detectCodexSkillCollision(proj);
+      expect(warning).not.toBeNull();
+      expect(warning).toContain(".agents/skills/aidlc/SKILL.md");
+      expect(warning).toContain(".codex/");
+      expect(warning).toContain("aidlc/");
+
+      const res = spawnSync(process.execPath, [DIST_ANTIGRAVITY_ADAPTER, "session-start"], {
+        cwd: proj,
+        input: JSON.stringify({
+          conversationId: "01995000-7a11-7000-8000-00000000a004",
+          cwd: proj,
+          source: "startup",
+        }),
+        env: {
+          ...process.env,
+          AIDLC_PROJECT_DIR: proj,
+          CLAUDE_PROJECT_DIR: proj,
+        },
+        encoding: "utf-8",
+      });
+      expect(res.status, res.stderr).toBe(0);
+      const output = JSON.parse(res.stdout.trim()) as {
+        injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }>;
+      };
+      const injected = output.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+      expect(injected).toContain(".agents/skills/aidlc/SKILL.md");
+      expect(injected).toContain("keep `aidlc/`");
+    } finally {
+      rmSync(proj, { recursive: true, force: true });
     }
   });
 });

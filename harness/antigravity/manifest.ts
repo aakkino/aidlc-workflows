@@ -47,6 +47,8 @@ const manifest: HarnessManifest = {
   name: "antigravity",
   productName: "Antigravity",
   configNextStep: "open this project in Antigravity, then run `/aidlc --doctor`",
+  // Antigravity 宿主向工具命令注入的专属环境变量标记，用于在多渠道共存项目中识别当前调用方
+  hostShell: { env: ["ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID"] },
   harnessDir: ".agent",
   orchestratorSkillPath: ".agent/skills/aidlc/SKILL.md",
   tierFlavor: "antigravity",

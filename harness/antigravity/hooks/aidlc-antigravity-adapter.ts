@@ -497,6 +497,35 @@ function injectSystemMessage(message: string): string {
   });
 }
 
+// 构造传递给核心 hook 子进程的环境变量，显式锁定 Antigravity 渠道避免多渠道串台
+export function buildCoreHookEnv(
+  projectDir: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  return {
+    ...baseEnv,
+    AIDLC_PROJECT_DIR: projectDir,
+    CLAUDE_PROJECT_DIR: projectDir,
+    AIDLC_HARNESS_DIR: ".agent",
+    AIDLC_HARNESS_NAME: "antigravity",
+  };
+}
+
+// 检测项目内是否存在 Codex 投影的 .agents/skills/aidlc/SKILL.md，防止 Antigravity 优先加载导致跨渠道串读
+export function detectCodexSkillCollision(projectDir: string): string | null {
+  const codexSkillPath = join(projectDir, ".agents", "skills", "aidlc", "SKILL.md");
+  if (!existsSync(codexSkillPath)) return null;
+  const hasCodexDir = existsSync(join(projectDir, ".codex"));
+  const targets = hasCodexDir
+    ? "`.codex/` and `.agents/skills/aidlc*`"
+    : "`.agents/skills/aidlc*`";
+  return (
+    "AI-DLC harness conflict detected: `.agents/skills/aidlc/SKILL.md` exists in this workspace. " +
+    "Antigravity scans `.agents/` before `.agent/`, so it can load the Codex AI-DLC skill instead of `.agent/skills/aidlc/SKILL.md`. " +
+    `Remove ${targets} to stay on the Antigravity harness (keep \`aidlc/\` and \`aidlc.settings*.json\` — all workflow state, artifacts, memory, and audit logs live there).`
+  );
+}
+
 function runCoreWithStderr(
   hookFile: string,
   stdinText: string,
@@ -518,11 +547,7 @@ function runCoreWithStderr(
     stdout: "pipe",
     stderr: "pipe",
     cwd: projectDir,
-    env: {
-      ...process.env,
-      AIDLC_PROJECT_DIR: projectDir,
-      CLAUDE_PROJECT_DIR: projectDir,
-    },
+    env: buildCoreHookEnv(projectDir),
   });
   return {
     stdout: r.stdout?.toString() ?? "",
@@ -565,15 +590,24 @@ export function dispatchSubcommand(
         JSON.stringify(input),
         projectDir,
       ).stdout.trim();
-      if (!out) return { stdout: "{}", exitCode: 0 };
-      try {
-        const parsed = asObject(JSON.parse(out));
-        const hso = asObject(parsed.hookSpecificOutput);
-        const ctx =
-          asString(hso.additionalContext) ?? asString(parsed.additionalContext);
-        if (ctx) return { stdout: injectSystemMessage(ctx), exitCode: 0 };
-      } catch {
-        return { stdout: injectSystemMessage(out), exitCode: 0 };
+      let ctx: string | undefined;
+      if (out) {
+        try {
+          const parsed = asObject(JSON.parse(out));
+          const hso = asObject(parsed.hookSpecificOutput);
+          ctx =
+            asString(hso.additionalContext) ??
+            asString(parsed.additionalContext);
+        } catch {
+          ctx = out;
+        }
+      }
+      const collisionWarning = detectCodexSkillCollision(projectDir);
+      const messages = [collisionWarning, ctx].filter(
+        (item): item is string => typeof item === "string" && item.length > 0,
+      );
+      if (messages.length > 0) {
+        return { stdout: injectSystemMessage(messages.join("\n\n")), exitCode: 0 };
       }
       return { stdout: "{}", exitCode: 0 };
     }
