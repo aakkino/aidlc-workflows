@@ -49,15 +49,14 @@ prohibition is about echoing raw fences in live orchestration turns.)
 
 On Antigravity, every structured question renders via the **`ask_question` modal
 tool**: the fenced ` ```question ` spec is the input, the tool call is the
-output, never the other way around. Map the spec fields 1:1:
+output, never the other way around. Map the spec fields to Antigravity's native
+`ask_question` schema:
 
 | Spec field | ask_question field |
 |------------|----------------------|
 | `prompt` | `questions[0].question` |
-| `header` | `questions[0].header` |
-| `multiSelect` | `questions[0].multiSelect` |
-| `options[].label` | `questions[0].options[].label` |
-| `options[].description` | `questions[0].options[].description` |
+| `multiSelect` | `questions[0].is_multi_select` |
+| `options[].label` + `options[].description` | `questions[0].options[]` (string items; combine label and description with ` — ` when helpful, prefix the recommended first option with `(Recommended) `) |
 
 Example — this spec:
 
@@ -78,11 +77,10 @@ renders as:
 ask_question({
   questions: [{
     question: "[Stage Name] complete. How would you like to proceed?",
-    header: "Approval",
-    multiSelect: false,
+    is_multi_select: false,
     options: [
-      { label: "Approve", description: "Continue to [next stage]" },
-      { label: "Request Changes", description: "Provide revision feedback" }
+      "(Recommended) Approve — Continue to [next stage]",
+      "Request Changes — Provide revision feedback"
     ]
   }]
 })
@@ -106,17 +104,10 @@ stays the last line alone:
 ask_question({
   questions: [{
     question: "- <each answer, as a summary bullet>\n\nDoes this all look correct before I generate the artifact?",
-    header: "Confirm",
-    multiSelect: false,
+    is_multi_select: false,
     options: [
-      {
-        label: "Looks correct",
-        description: "Generate the artifact from these answers"
-      },
-      {
-        label: "Request changes",
-        description: "Revise one or more answers before generation"
-      }
+      "(Recommended) Looks correct — Generate the artifact from these answers",
+      "Request changes — Revise one or more answers before generation"
     ]
   }]
 })

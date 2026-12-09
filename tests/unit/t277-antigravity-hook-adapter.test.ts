@@ -19,15 +19,21 @@ import {
   buildClaudeInput,
   buildCoreHookEnv,
   detectCodexSkillCollision,
+  extractSubagentLaunchFromText,
   extractUserPromptText,
   isDuplicateMintTurn,
   mintCursorPath,
+  normalizeAskQuestionInput,
+  normalizeToolName,
+  parseAskQuestionAnswers,
+  readLatestTranscriptAskQuestion,
   readLatestTranscriptUserInput,
   resolveCwd,
   resolveMintPayload,
   resolveMintSessionKey,
   resolveSessionId,
   resolveTranscriptPath,
+  subagentRegistryPath,
 } from "../../harness/antigravity/hooks/aidlc-antigravity-adapter.ts";
 import { discoverableRuntimeHarness } from "../../core/tools/aidlc-runtime-paths.ts";
 import { writeSessionBinding } from "../../core/tools/aidlc-lib.ts";
@@ -806,6 +812,594 @@ describe("Antigravity multi-harness isolation and Codex skill collision detectio
       expect(injected).toContain("keep `aidlc/`");
     } finally {
       rmSync(proj, { recursive: true, force: true });
+    }
+  });
+});
+
+function readAllAuditText(recordDir: string): string {
+  const auditDir = join(recordDir, "audit");
+  if (!existsSync(auditDir)) return "";
+  let combined = "";
+  for (const file of readdirSync(auditDir)) {
+    if (!file.endsWith(".md")) continue;
+    combined += `${readFileSync(join(auditDir, file), "utf-8")}\n`;
+  }
+  return combined;
+}
+
+describe("Antigravity P0/P1/P2: ask_question picker mint, context injection, dispatch overwrite, and async subagent lifecycle", () => {
+  test("normalizes ask_question / search_web names, parses JSON-encoded questions and A1/A2 multiline answers", () => {
+    expect(normalizeToolName("ask_question")).toBe("AskUserQuestion");
+    expect(normalizeToolName("search_web")).toBe("WebSearch");
+
+    const normalized = normalizeAskQuestionInput({
+      questions: JSON.stringify([
+        {
+          question: "本次希望如何执行扫描？",
+          is_multi_select: false,
+          options: ["(Recommended) Focused scan", "Full rescan"],
+        },
+        {
+          question: "需要包含哪些附加模块？",
+          is_multi_select: true,
+          options: ["A", "B"],
+        },
+      ]),
+    });
+    expect(Array.isArray(normalized.questions)).toBe(true);
+    const qs = normalized.questions as Array<{
+      question: string;
+      multiSelect?: boolean;
+      options?: string[];
+    }>;
+    expect(qs).toHaveLength(2);
+    expect(qs[0]?.multiSelect).toBe(false);
+    expect(qs[1]?.multiSelect).toBe(true);
+
+    const parsed = parseAskQuestionAnswers(
+      [
+        "Created At: 2026-12-09T11:20:08+08:00",
+        "Completed At: 2026-12-09T11:21:12+08:00",
+        "Duration: 53s",
+        "A1: (Recommended) Focused scan",
+        "A2: A",
+        "补充说明第二行",
+      ].join("\n"),
+      normalized,
+    );
+    expect(parsed.answers).toEqual({
+      "本次希望如何执行扫描？": "(Recommended) Focused scan",
+      "需要包含哪些附加模块？": "A\n补充说明第二行",
+    });
+
+    // 对象格式（q1 -> 题干重键）与空回答兼容
+    expect(
+      parseAskQuestionAnswers({ answers: { q1: "(Recommended) Focused scan" } }, normalized),
+    ).toEqual({ answers: { "本次希望如何执行扫描？": "(Recommended) Focused scan" } });
+    expect(parseAskQuestionAnswers("Created At: 2026-12-09\nDuration: 5s", normalized)).toEqual({
+      answers: {},
+    });
+
+    // invoke_subagent 返回文本解析 child conversationId
+    expect(
+      extractSubagentLaunchFromText(
+        'Created the following subagent:\n{\n  "conversationId": "e3ef8f88-0fc2-4636-a26d-4365615f28f9"\n}',
+      ),
+    ).toBe("e3ef8f88-0fc2-4636-a26d-4365615f28f9");
+  });
+
+  test("mints HUMAN_TURN (Source: picker) + injects --message id from transcript ask_question result so log answer succeeds in the same turn", () => {
+    expect(existsSync(DIST_ANTIGRAVITY_ADAPTER)).toBe(true);
+    expect(existsSync(DIST_ANTIGRAVITY_CLI)).toBe(true);
+    resetAidlcEnv();
+    const proj = createOrchestrationTestProject();
+    const transcriptDir = mkdtempSync(join(tmpdir(), "aidlc-ag-ask-e2e-"));
+    const sessionId = "01995000-7a11-7000-8000-00000000a021";
+    try {
+      cpSync(join(DIST_ANTIGRAVITY_ROOT, ".agent"), join(proj, ".agent"), { recursive: true });
+      seedStateFile(proj, join(FIXTURES_DIR, "state-brownfield-feature.md"));
+      const recordDir = seededRecordDir(proj);
+      writeSessionBinding(proj, sessionId, "default", basename(recordDir), "create");
+
+      const transcriptPath = join(transcriptDir, "transcript.jsonl");
+      writeFileSync(
+        transcriptPath,
+        `${JSON.stringify({
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          created_at: "2026-12-09T03:13:15Z",
+          content: "<USER_REQUEST>\n/aidlc --scope express 开始执行\n</USER_REQUEST>",
+        })}\n`,
+        "utf-8",
+      );
+
+      const env = buildIsolatedHookEnv(proj, {
+        ANTIGRAVITY_AGENT: "1",
+        ANTIGRAVITY_CONVERSATION_ID: sessionId,
+        AIDLC_SESSION_ID: sessionId,
+        AIDLC_HARNESS_DIR: ".agent",
+        AIDLC_HARNESS_NAME: "antigravity",
+      });
+
+      const runAdapter = (subcommand: string, payload: Record<string, unknown>) =>
+        spawnSync(
+          process.execPath,
+          [join(proj, ".agent", "hooks", "aidlc-antigravity-adapter.ts"), subcommand],
+          {
+            cwd: proj,
+            input: JSON.stringify({ conversationId: sessionId, cwd: proj, transcriptPath, ...payload }),
+            env,
+            encoding: "utf-8",
+          },
+        );
+
+      const runCli = (args: string[]) =>
+        spawnSync(
+          process.execPath,
+          [join(proj, ".agent", "tools", "aidlc.ts"), ...args],
+          { cwd: proj, env, encoding: "utf-8" },
+        );
+
+      // 1. 回合开始：开场 USER_INPUT 触发 mint
+      const initMint = runAdapter("mint", { invocationNum: 1 });
+      expect(initMint.status, initMint.stderr).toBe(0);
+      expect(countAuditHumanTurns(recordDir)).toBe(1);
+
+      // 2. 记录一个待回答决策（复现 reverse-engineering CodeKB 扫描选择）
+      const logDecision = runCli([
+        "engine",
+        "log",
+        "decision",
+        "--stage",
+        "requirements-analysis",
+        "--decision",
+        "本次希望如何执行扫描？",
+        "--options",
+        "Focused scan,Full rescan",
+      ]);
+      expect(logDecision.status, logDecision.stderr).toBe(0);
+
+      // 3. 模型在同一回合调用 ask_question，用户在弹窗中选择选项 1 后同步写入 transcript
+      appendFileSync(
+        transcriptPath,
+        `${JSON.stringify({
+          step_index: 37,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-09T03:20:02Z",
+          tool_calls: [
+            {
+              name: "ask_question",
+              args: {
+                questions: JSON.stringify([
+                  {
+                    is_multi_select: false,
+                    options: [
+                      "(Recommended) Focused scan — 聚焦扫描并增量合并",
+                      "Full rescan — 全量重新扫描",
+                    ],
+                    question: "本次希望如何执行扫描？",
+                  },
+                ]),
+              },
+            },
+          ],
+        })}\n${JSON.stringify({
+          step_index: 38,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "DONE",
+          created_at: "2026-12-09T03:20:08Z",
+          content:
+            "Created At: 2026-12-09T11:20:08+08:00\nCompleted At: 2026-12-09T11:21:12+08:00\nDuration: 53s\nA1: (Recommended) Focused scan — 聚焦扫描并增量合并",
+        })}\n`,
+        "utf-8",
+      );
+
+      const parsedAsk = readLatestTranscriptAskQuestion(transcriptPath);
+      expect(parsedAsk).not.toBeNull();
+      expect(parsedAsk?.stepIndex).toBe(38);
+      expect(parsedAsk?.toolResponse.answers["本次希望如何执行扫描？"]).toBe(
+        "(Recommended) Focused scan — 聚焦扫描并增量合并",
+      );
+
+      // 4. 工具返回后触发 PreInvocation -> mint，应铸造 picker HUMAN_TURN 并通过 injectSteps 回注 --message <id>
+      const pickerMint = runAdapter("mint", { invocationNum: 2 });
+      expect(pickerMint.status, pickerMint.stderr).toBe(0);
+      const pickerMintOut = JSON.parse(pickerMint.stdout.trim()) as {
+        injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }>;
+      };
+      const injectedMsg = pickerMintOut.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+      expect(injectedMsg).toContain("--message ");
+
+      expect(countAuditHumanTurns(recordDir)).toBe(2);
+      const auditText = readAllAuditText(recordDir);
+      expect(auditText).toContain("**Source**: picker");
+      expect(auditText).toContain("**Event**: QUESTION_REPLIED");
+      expect(
+        existsSync(join(recordDir, ".aidlc-engine", "hooks-health", "record-human-turn.last")),
+      ).toBe(true);
+
+      // 5. 紧接着在同一回合执行 log answer，必须直接成功，不再报 "Your answer didn't reach AI-DLC"
+      const logAnswer = runCli([
+        "engine",
+        "log",
+        "answer",
+        "--stage",
+        "requirements-analysis",
+        "--details",
+        "Focused scan",
+      ]);
+      expect(logAnswer.status, `${logAnswer.stdout}\n${logAnswer.stderr}`).toBe(0);
+      expect(JSON.parse(logAnswer.stdout.trim())).toMatchObject({
+        emitted: "QUESTION_ANSWERED",
+        stage: "requirements-analysis",
+      });
+
+      // 6. 同一回合再次触发 PreInvocation (mint) 必须幂等去重，不再重复写入 HUMAN_TURN
+      const dupMint = runAdapter("mint", { invocationNum: 3 });
+      expect(dupMint.status, dupMint.stderr).toBe(0);
+      expect(JSON.parse(dupMint.stdout.trim())).toEqual({});
+      expect(countAuditHumanTurns(recordDir)).toBe(2);
+
+      // 7. 若后续 ask_question 关闭未作答（空答案），应记 QUESTION_UNANSWERED 而非 HUMAN_TURN，并回注编号重问提示
+      appendFileSync(
+        transcriptPath,
+        `${JSON.stringify({
+          step_index: 41,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-09T03:25:00Z",
+          tool_calls: [
+            {
+              name: "ask_question",
+              args: {
+                questions: JSON.stringify([
+                  {
+                    is_multi_select: false,
+                    options: ["Approve", "Request Changes"],
+                    question: "Stage complete. Proceed?",
+                  },
+                ]),
+              },
+            },
+          ],
+        })}\n${JSON.stringify({
+          step_index: 42,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "ERROR",
+          created_at: "2026-12-09T03:25:10Z",
+          content: "User dismissed the dialog",
+        })}\n`,
+        "utf-8",
+      );
+
+      const unansweredMint = runAdapter("mint", { invocationNum: 4 });
+      expect(unansweredMint.status, unansweredMint.stderr).toBe(0);
+      expect(countAuditHumanTurns(recordDir)).toBe(2);
+      expect(readAllAuditText(recordDir)).toContain("**Event**: QUESTION_UNANSWERED");
+      const unansweredOut = JSON.parse(unansweredMint.stdout.trim()) as {
+        injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }>;
+      };
+      expect(unansweredOut.injectSteps?.[0]?.systemMessage?.systemMessage ?? "").toContain(
+        "Stage complete. Proceed?",
+      );
+    } finally {
+      cleanupTestProject(proj);
+      rmSync(transcriptDir, { recursive: true, force: true });
+    }
+  });
+
+  test("relays PostToolUse ask_question pendingContext once on the next PreInvocation without double-minting", () => {
+    expect(existsSync(DIST_ANTIGRAVITY_ADAPTER)).toBe(true);
+    resetAidlcEnv();
+    const proj = createOrchestrationTestProject();
+    const transcriptDir = mkdtempSync(join(tmpdir(), "aidlc-ag-post-ask-"));
+    const sessionId = "01995000-7a11-7000-8000-00000000a022";
+    try {
+      cpSync(join(DIST_ANTIGRAVITY_ROOT, ".agent"), join(proj, ".agent"), { recursive: true });
+      seedStateFile(proj, join(FIXTURES_DIR, "state-brownfield-feature.md"));
+      const recordDir = seededRecordDir(proj);
+      writeSessionBinding(proj, sessionId, "default", basename(recordDir), "create");
+
+      const transcriptPath = join(transcriptDir, "transcript.jsonl");
+      writeFileSync(
+        transcriptPath,
+        `${JSON.stringify({
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          created_at: "2026-12-09T03:13:15Z",
+          content: "<USER_REQUEST>\n继续\n</USER_REQUEST>",
+        })}\n${JSON.stringify({
+          step_index: 10,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-09T03:14:00Z",
+          tool_calls: [
+            {
+              name: "ask_question",
+              args: {
+                questions: JSON.stringify([
+                  {
+                    is_multi_select: false,
+                    options: ["Option A", "Option B"],
+                    question: "Pick one?",
+                  },
+                ]),
+              },
+            },
+          ],
+        })}\n${JSON.stringify({
+          step_index: 11,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "DONE",
+          created_at: "2026-12-09T03:14:05Z",
+          content: "A1: Option A",
+        })}\n`,
+        "utf-8",
+      );
+
+      const env = buildIsolatedHookEnv(proj, {
+        ANTIGRAVITY_AGENT: "1",
+        ANTIGRAVITY_CONVERSATION_ID: sessionId,
+        AIDLC_SESSION_ID: sessionId,
+      });
+
+      // PostToolUse 已读到落盘结果，立即铸造 1 次 HUMAN_TURN 并把 --message id 暂存在游标 pendingContext
+      const postRes = spawnSync(
+        process.execPath,
+        [join(proj, ".agent", "hooks", "aidlc-antigravity-adapter.ts"), "audit-and-sensors"],
+        {
+          cwd: proj,
+          input: JSON.stringify({
+            conversationId: sessionId,
+            cwd: proj,
+            transcriptPath,
+            stepIdx: 11,
+            toolCall: {
+              id: "call_1",
+              name: "ask_question",
+              args: {
+                questions: [{ question: "Pick one?", options: ["Option A", "Option B"] }],
+              },
+            },
+          }),
+          env,
+          encoding: "utf-8",
+        },
+      );
+      expect(postRes.status, postRes.stderr).toBe(0);
+      expect(countAuditHumanTurns(recordDir)).toBe(1);
+
+      // 紧随其后的 PreInvocation 命中去重，不重复写 HUMAN_TURN，但一次性把暂存的 --message id 注入给模型
+      const mintRes = spawnSync(
+        process.execPath,
+        [join(proj, ".agent", "hooks", "aidlc-antigravity-adapter.ts"), "mint"],
+        {
+          cwd: proj,
+          input: JSON.stringify({
+            conversationId: sessionId,
+            cwd: proj,
+            transcriptPath,
+            invocationNum: 2,
+          }),
+          env,
+          encoding: "utf-8",
+        },
+      );
+      expect(mintRes.status, mintRes.stderr).toBe(0);
+      expect(countAuditHumanTurns(recordDir)).toBe(1);
+      const mintOut = JSON.parse(mintRes.stdout.trim()) as {
+        injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }>;
+      };
+      expect(mintOut.injectSteps?.[0]?.systemMessage?.systemMessage ?? "").toContain("--message ");
+
+      // 再下一次 PreInvocation 不会重复注入 pendingContext
+      const mintRes2 = spawnSync(
+        process.execPath,
+        [join(proj, ".agent", "hooks", "aidlc-antigravity-adapter.ts"), "mint"],
+        {
+          cwd: proj,
+          input: JSON.stringify({
+            conversationId: sessionId,
+            cwd: proj,
+            transcriptPath,
+            invocationNum: 3,
+          }),
+          env,
+          encoding: "utf-8",
+        },
+      );
+      expect(mintRes2.status, mintRes2.stderr).toBe(0);
+      expect(JSON.parse(mintRes2.stdout.trim())).toEqual({});
+    } finally {
+      cleanupTestProject(proj);
+      rmSync(transcriptDir, { recursive: true, force: true });
+    }
+  });
+
+  test("allows ask_question and search_web during Plan Approval wait while keeping write_file blocked", () => {
+    expect(existsSync(DIST_ANTIGRAVITY_ADAPTER)).toBe(true);
+    resetAidlcEnv();
+    const proj = createOrchestrationTestProject();
+    const sessionId = "01995000-7a11-7000-8000-00000000a023";
+    try {
+      cpSync(join(DIST_ANTIGRAVITY_ROOT, ".agent"), join(proj, ".agent"), { recursive: true });
+      seedStateFile(proj, join(FIXTURES_DIR, "state-construction.md"));
+      const recordDir = seededRecordDir(proj);
+      const statePath = join(recordDir, "aidlc-state.md");
+      const codeGenState = readFileSync(statePath, "utf-8")
+        .replace("- [-] functional-design — EXECUTE", "- [x] functional-design — EXECUTE")
+        .replace("- [ ] code-generation — EXECUTE", "- [-] code-generation — EXECUTE")
+        .replace("- **Current Stage**: functional-design", "- **Current Stage**: code-generation");
+      writeFileSync(statePath, codeGenState, "utf-8");
+      writeSessionBinding(proj, sessionId, "default", basename(recordDir), "create");
+
+      const env = buildIsolatedHookEnv(proj, {
+        ANTIGRAVITY_AGENT: "1",
+        ANTIGRAVITY_CONVERSATION_ID: sessionId,
+        AIDLC_SESSION_ID: sessionId,
+      });
+
+      const runGuard = (name: string, args: Record<string, unknown>) =>
+        spawnSync(
+          process.execPath,
+          [join(proj, ".agent", "hooks", "aidlc-antigravity-adapter.ts"), "guards"],
+          {
+            cwd: proj,
+            input: JSON.stringify({
+              conversationId: sessionId,
+              cwd: proj,
+              toolCall: { name, args },
+            }),
+            env,
+            encoding: "utf-8",
+          },
+        );
+
+      // ask_question 与 search_web 必须放行
+      const askGuard = runGuard("ask_question", {
+        questions: [
+          {
+            question: "Approve the code generation plan?",
+            is_multi_select: false,
+            options: ["Approve", "Request Changes"],
+          },
+        ],
+      });
+      expect(askGuard.status, askGuard.stderr).toBe(0);
+      expect(JSON.parse(askGuard.stdout.trim())).toEqual({ decision: "allow" });
+
+      const searchGuard = runGuard("search_web", { query: "bun test" });
+      expect(searchGuard.status, searchGuard.stderr).toBe(0);
+      expect(JSON.parse(searchGuard.stdout.trim())).toEqual({ decision: "allow" });
+
+      // 真正的源码写入仍被 Plan Approval 守卫拦截
+      const writeGuard = runGuard("write_file", {
+        Path: join(proj, "src", "app.ts"),
+        Content: "export const x = 1;\n",
+      });
+      expect(writeGuard.status, writeGuard.stderr).toBe(0);
+      expect(JSON.parse(writeGuard.stdout.trim()).decision).toBe("deny");
+    } finally {
+      cleanupTestProject(proj);
+    }
+  });
+
+  test("overwrites invoke_subagent Prompt with stage rules and defers SUBAGENT_COMPLETED until child Stop", () => {
+    expect(existsSync(DIST_ANTIGRAVITY_ADAPTER)).toBe(true);
+    resetAidlcEnv();
+    const proj = createOrchestrationTestProject();
+    const parentSessionId = "01995000-7a11-7000-8000-00000000a024";
+    const childSessionId = "01995000-7a11-7000-8000-00000000a025";
+    try {
+      cpSync(join(DIST_ANTIGRAVITY_ROOT, ".agent"), join(proj, ".agent"), { recursive: true });
+      seedStateFile(proj, join(FIXTURES_DIR, "state-brownfield-feature.md"));
+      const recordDir = seededRecordDir(proj);
+      writeSessionBinding(proj, parentSessionId, "default", basename(recordDir), "create");
+
+      const env = buildIsolatedHookEnv(proj, {
+        ANTIGRAVITY_AGENT: "1",
+        ANTIGRAVITY_CONVERSATION_ID: parentSessionId,
+        AIDLC_SESSION_ID: parentSessionId,
+      });
+
+      const runAdapter = (
+        subcommand: string,
+        payload: Record<string, unknown>,
+        overrideSession = parentSessionId,
+      ) =>
+        spawnSync(
+          process.execPath,
+          [join(proj, ".agent", "hooks", "aidlc-antigravity-adapter.ts"), subcommand],
+          {
+            cwd: proj,
+            input: JSON.stringify({ conversationId: overrideSession, cwd: proj, ...payload }),
+            env: buildIsolatedHookEnv(proj, {
+              ANTIGRAVITY_AGENT: "1",
+              ANTIGRAVITY_CONVERSATION_ID: overrideSession,
+              AIDLC_SESSION_ID: overrideSession,
+            }),
+            encoding: "utf-8",
+          },
+        );
+
+      // 1. PreToolUse (invoke_subagent): 注入阶段规则到 overwrite.Prompt，写 SUBAGENT_DISPATCHED 并登记 in-flight
+      const originalPrompt = "Execute reverse-engineering scan for this repository.";
+      const guardRes = runAdapter("guards", {
+        toolCall: {
+          name: "invoke_subagent",
+          args: {
+            TypeName: "aidlc-developer-agent",
+            Role: "Developer Lead",
+            Prompt: originalPrompt,
+          },
+        },
+      });
+      expect(guardRes.status, guardRes.stderr).toBe(0);
+      const guardOut = JSON.parse(guardRes.stdout.trim()) as {
+        decision?: string;
+        overwrite?: { Prompt?: string };
+      };
+      expect(guardOut.decision).toBe("allow");
+      expect(guardOut.overwrite?.Prompt).toBeDefined();
+      expect(guardOut.overwrite?.Prompt).toContain(originalPrompt);
+      expect((guardOut.overwrite?.Prompt?.length ?? 0) > originalPrompt.length).toBe(true);
+
+      const inflightPath = join(proj, "aidlc", ".aidlc-engine", "sessions", "subagent-inflight.json");
+      expect(existsSync(inflightPath)).toBe(true);
+      const inflightBefore = JSON.parse(readFileSync(inflightPath, "utf-8")) as {
+        entries: Array<{ sessionId: string | null }>;
+      };
+      expect(inflightBefore.entries).toHaveLength(1);
+      expect(readAllAuditText(recordDir)).toContain("**Event**: SUBAGENT_DISPATCHED");
+
+      // 2. PostToolUse (invoke_subagent): 异步启动返回时不提前写 SUBAGENT_COMPLETED，而是登记子会话映射
+      const postRes = runAdapter("audit-and-sensors", {
+        toolCall: {
+          name: "invoke_subagent",
+          args: {
+            TypeName: "aidlc-developer-agent",
+            Role: "Developer Lead",
+            Prompt: originalPrompt,
+          },
+        },
+        toolResult: `Created the following subagent:\n{"conversationId":"${childSessionId}"}`,
+      });
+      expect(postRes.status, postRes.stderr).toBe(0);
+      expect(readAllAuditText(recordDir)).not.toContain("**Event**: SUBAGENT_COMPLETED");
+      const registryPath = subagentRegistryPath(proj);
+      expect(registryPath && existsSync(registryPath)).toBe(true);
+
+      // 3. 子代理会话触发 PreInvocation (mint) 时，不把子代理启动指令误铸造为 HUMAN_TURN
+      const childMint = runAdapter(
+        "mint",
+        { prompt: originalPrompt, invocationNum: 1 },
+        childSessionId,
+      );
+      expect(childMint.status, childMint.stderr).toBe(0);
+      expect(countAuditHumanTurns(recordDir)).toBe(0);
+
+      // 4. 子代理完成并触发其自身的 Stop 钩子 -> 上报真实 SubagentStop，写 SUBAGENT_COMPLETED 并清空 in-flight
+      const childStop = runAdapter("stop", {}, childSessionId);
+      expect(childStop.status, childStop.stderr).toBe(0);
+      expect(JSON.parse(childStop.stdout.trim())).toEqual({ decision: "allow" });
+      expect(readAllAuditText(recordDir)).toContain("**Event**: SUBAGENT_COMPLETED");
+
+      const inflightAfter = existsSync(inflightPath)
+        ? (JSON.parse(readFileSync(inflightPath, "utf-8")) as { entries: unknown[] })
+        : { entries: [] };
+      expect(inflightAfter.entries).toHaveLength(0);
+      void env;
+    } finally {
+      cleanupTestProject(proj);
     }
   });
 });

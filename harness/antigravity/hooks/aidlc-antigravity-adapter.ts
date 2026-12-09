@@ -13,9 +13,10 @@
 //                                           aidlc-deliver-stage-rules.ts)
 //   - PostToolUse   -> `audit-and-sensors` (aidlc-write-audit-log.ts,
 //                                           aidlc-run-sensors.ts,
-//                                           aidlc-log-subagent.ts)
+//                                           aidlc-record-human-turn.ts [ask_question],
+//                                           antigravity 异步子代理登记 / 同步 Task 兼容)
 //   - PostToolUse   -> `runtime-compile`   (aidlc-rebuild-stage-graph.ts)
-//   - Stop          -> `stop`              (aidlc-continue-workflow.ts)
+//   - Stop          -> `stop`              (子代理完成转 SubagentStop / 主会话 aidlc-continue-workflow.ts)
 
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -123,14 +124,86 @@ export function normalizeToolName(rawName: string | undefined): string {
     case "invoke_subagent":
     case "Task":
       return "Task";
+    case "ask_question":
+    case "AskUserQuestion":
+      return "AskUserQuestion";
+    case "search_web":
+    case "WebSearch":
+      return "WebSearch";
     default:
       return rawName ?? "";
   }
 }
 
+// 解包 Antigravity transcript 中 tool_calls[].args 可能存在的单层 JSON 字符串编码
+function unwrapTranscriptArg(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("[") && trimmed.endsWith("]")) ||
+      (trimmed.startsWith("{") && trimmed.endsWith("}")))
+  ) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return value;
+    }
+  }
+  return value;
+}
+
+export interface NormalizedPickerQuestion {
+  question: string;
+  options?: Array<string | { label: string; description?: string }>;
+  multiSelect?: boolean;
+  header?: string;
+  id?: string;
+}
+
+// 将 Antigravity 原生 ask_question 参数（questions 可为 JSON 字符串，字段为 is_multi_select）
+// 归一化为核心 aidlc-record-human-turn.ts 识别的 AskUserQuestion 输入结构。
+export function normalizeAskQuestionInput(rawArgs: JsonObject): JsonObject {
+  const rawQuestions = unwrapTranscriptArg(rawArgs.questions);
+  if (!Array.isArray(rawQuestions)) {
+    return rawArgs;
+  }
+  const normalizedQuestions: NormalizedPickerQuestion[] = [];
+  for (const item of rawQuestions) {
+    const q = asObject(item);
+    const questionText = asString(q.question);
+    if (!questionText) continue;
+    const entry: NormalizedPickerQuestion = { question: questionText };
+    if (Array.isArray(q.options)) {
+      entry.options = q.options.filter(
+        (opt): opt is string | { label: string; description?: string } =>
+          typeof opt === "string" ||
+          (opt !== null &&
+            typeof opt === "object" &&
+            typeof (opt as { label?: unknown }).label === "string"),
+      );
+    }
+    const multi =
+      typeof q.multiSelect === "boolean"
+        ? q.multiSelect
+        : typeof q.is_multi_select === "boolean"
+        ? q.is_multi_select
+        : undefined;
+    if (multi !== undefined) entry.multiSelect = multi;
+    const header = asString(q.header);
+    if (header) entry.header = header;
+    const id = asString(q.id);
+    if (id) entry.id = id;
+    normalizedQuestions.push(entry);
+  }
+  return { ...rawArgs, questions: normalizedQuestions };
+}
+
 export function normalizeToolInput(
   canonicalTool: string,
   rawArgs: JsonObject,
+  rawToolName?: string,
 ): JsonObject {
   if (canonicalTool === "Bash") {
     const command =
@@ -197,12 +270,24 @@ export function normalizeToolInput(
       asString(rawArgs.description) ?? asString(rawArgs.Role) ?? "";
     const prompt =
       asString(rawArgs.prompt) ?? asString(rawArgs.Prompt) ?? "";
+    // Antigravity 的 invoke_subagent 始终后台异步启动，补齐 run_in_background 标记以便
+    // aidlc-deliver-stage-rules.ts 正确登记 subagent-inflight 账本。
+    const runInBackground =
+      typeof rawArgs.run_in_background === "boolean"
+        ? rawArgs.run_in_background
+        : rawToolName === "invoke_subagent"
+        ? true
+        : undefined;
     return {
       ...rawArgs,
       subagent_type: subagentType,
       description,
       prompt,
+      ...(runInBackground !== undefined ? { run_in_background: runInBackground } : {}),
     };
+  }
+  if (canonicalTool === "AskUserQuestion") {
+    return normalizeAskQuestionInput(rawArgs);
   }
   return rawArgs;
 }
@@ -222,7 +307,7 @@ export function buildClaudeInput(
   const rawToolArgs = Object.keys(toolCall).length > 0
     ? asObject(toolCall.args)
     : asObject(event.tool_input);
-  const toolInput = normalizeToolInput(canonicalTool, rawToolArgs);
+  const toolInput = normalizeToolInput(canonicalTool, rawToolArgs, rawToolName);
 
   // 注意：不将 Antigravity 专有格式的 transcriptPath 透传为 Claude 协议的
   // transcript_path，避免核心 Stop / HumanTurn 钩子将其误按 Claude transcript
@@ -296,11 +381,11 @@ export interface TranscriptUserInput {
   stepIndex: number | null;
 }
 
-function readFullTranscriptContent(
+function readFullTranscriptRecord(
   transcriptPath: string,
   lineIndex: number,
   expectedStepIndex: number | null,
-): string | null {
+): JsonObject | null {
   try {
     const base = basename(transcriptPath);
     if (base !== "transcript.jsonl") return null;
@@ -310,7 +395,6 @@ function readFullTranscriptContent(
     const candidate = lines[lineIndex];
     if (!candidate?.trim()) return null;
     const parsed = asObject(JSON.parse(candidate));
-    if (parsed.type !== "USER_INPUT" || typeof parsed.content !== "string") return null;
     if (
       expectedStepIndex !== null &&
       typeof parsed.step_index === "number" &&
@@ -318,9 +402,429 @@ function readFullTranscriptContent(
     ) {
       return null;
     }
-    return parsed.content;
+    return parsed;
   } catch {
     return null;
+  }
+}
+
+function readFullTranscriptContent(
+  transcriptPath: string,
+  lineIndex: number,
+  expectedStepIndex: number | null,
+): string | null {
+  const parsed = readFullTranscriptRecord(transcriptPath, lineIndex, expectedStepIndex);
+  if (parsed?.type !== "USER_INPUT" || typeof parsed.content !== "string") {
+    return null;
+  }
+  return parsed.content;
+}
+
+// 解析 Antigravity ask_question 的返回内容（纯文本 "A1: ..." 或结构化对象 { answers }），
+// 归一化为 Claude Code AskUserQuestion 标准的 { answers: { [questionText]: answerText } }。
+export function parseAskQuestionAnswers(
+  rawResult: unknown,
+  normalizedToolInput?: JsonObject,
+): { answers: Record<string, string> } {
+  const questions = Array.isArray(normalizedToolInput?.questions)
+    ? (normalizedToolInput.questions as NormalizedPickerQuestion[])
+    : [];
+  const keyForIndex = (oneBasedIndex: number): string => {
+    const q = questions[oneBasedIndex - 1];
+    return q?.question || `q${oneBasedIndex}`;
+  };
+  const keyForRawKey = (rawKey: string): string => {
+    const match = /^q(\d+)$/i.exec(rawKey.trim());
+    if (match) {
+      const idx = Number.parseInt(match[1] ?? "", 10);
+      if (Number.isInteger(idx) && idx >= 1 && questions[idx - 1]?.question) {
+        return questions[idx - 1]!.question;
+      }
+    }
+    return rawKey;
+  };
+
+  if (rawResult !== null && typeof rawResult === "object" && !Array.isArray(rawResult)) {
+    const obj = rawResult as JsonObject;
+    if (obj.answers !== null && typeof obj.answers === "object" && !Array.isArray(obj.answers)) {
+      const answers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(obj.answers as Record<string, unknown>)) {
+        let text = "";
+        if (typeof v === "string") {
+          text = v.trim();
+        } else if (Array.isArray(v)) {
+          text = v
+            .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+            .map((item) => item.trim())
+            .join(", ");
+        }
+        if (text) answers[keyForRawKey(k)] = text;
+      }
+      return { answers };
+    }
+    return { answers: {} };
+  }
+
+  if (typeof rawResult !== "string") return { answers: {} };
+  const trimmed = rawResult.trim();
+  if (!trimmed) return { answers: {} };
+
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parseAskQuestionAnswers(parsed, normalizedToolInput);
+      }
+    } catch {
+      // 非 JSON 文本，按纯文本 A1: 行解析
+    }
+  }
+
+  const lines = trimmed.split(/\r?\n/);
+  const answers: Record<string, string> = {};
+  let currentIdx: number | null = null;
+  let currentBuf: string[] = [];
+
+  const flush = (): void => {
+    if (currentIdx === null) return;
+    const text = currentBuf.join("\n").trim();
+    if (text) {
+      answers[keyForIndex(currentIdx)] = text;
+    }
+    currentIdx = null;
+    currentBuf = [];
+  };
+
+  for (const line of lines) {
+    const m = /^A(\d+):[ \t]*(.*)$/.exec(line);
+    if (m) {
+      flush();
+      const idx = Number.parseInt(m[1] ?? "", 10);
+      if (Number.isInteger(idx) && idx >= 1) {
+        currentIdx = idx;
+        currentBuf = [m[2] ?? ""];
+      }
+      continue;
+    }
+    if (currentIdx !== null) {
+      currentBuf.push(line);
+    }
+  }
+  flush();
+
+  return { answers };
+}
+
+export interface TranscriptAskQuestionResult {
+  toolInput: JsonObject;
+  toolResponse: { answers: Record<string, string> };
+  turnKey: string;
+  lineIndex: number;
+  stepIndex: number | null;
+}
+
+interface ParsedTranscriptRow {
+  lineIndex: number;
+  record: JsonObject;
+  stepIndex: number | null;
+}
+
+function parseTranscriptRows(transcriptPath: string): ParsedTranscriptRow[] {
+  try {
+    const text = readFileSync(transcriptPath, "utf-8");
+    const lines = text.split(/\r?\n/);
+    const rows: ParsedTranscriptRow[] = [];
+    for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+      const line = lines[lineIndex];
+      if (!line?.trim()) continue;
+      try {
+        const record = asObject(JSON.parse(line));
+        const stepIndex =
+          typeof record.step_index === "number" && Number.isInteger(record.step_index)
+            ? record.step_index
+            : null;
+        rows.push({ lineIndex, record, stepIndex });
+      } catch {
+        // 忽略半行或损坏 JSON
+      }
+    }
+    return rows;
+  } catch {
+    return [];
+  }
+}
+
+function resolveTranscriptRecordField<T>(
+  transcriptPath: string,
+  row: ParsedTranscriptRow,
+  field: string,
+  check: (value: unknown) => value is T,
+): T | null {
+  const truncated = Array.isArray(row.record.truncated_fields)
+    ? row.record.truncated_fields
+    : [];
+  if (truncated.includes(field)) {
+    const full = readFullTranscriptRecord(transcriptPath, row.lineIndex, row.stepIndex);
+    if (full && check(full[field])) return full[field];
+  }
+  const direct = row.record[field];
+  return check(direct) ? direct : null;
+}
+
+// 从 transcript 中定位最新一次已完成的 ask_question 调用及其对应工具返回（A1: ...），
+// 用于在 PreInvocation（以及 PostToolUse）中补齐弹窗选择的 HUMAN_TURN 铸造。
+export function readLatestTranscriptAskQuestion(
+  transcriptPath: string,
+): TranscriptAskQuestionResult | null {
+  const rows = parseTranscriptRows(transcriptPath);
+  if (rows.length === 0) return null;
+
+  let latest: TranscriptAskQuestionResult | null = null;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    if (row.record.type !== "PLANNER_RESPONSE") continue;
+    const toolCalls = resolveTranscriptRecordField(
+      transcriptPath,
+      row,
+      "tool_calls",
+      Array.isArray,
+    );
+    if (!toolCalls || toolCalls.length === 0) continue;
+
+    // 收集紧随该 PLANNER_RESPONSE 之后、在下一个 PLANNER_RESPONSE 或 USER_INPUT 之前的工具结果 step
+    const resultRows: ParsedTranscriptRow[] = [];
+    for (let j = i + 1; j < rows.length; j++) {
+      const next = rows[j]!;
+      if (next.record.type === "PLANNER_RESPONSE" || next.record.type === "USER_INPUT") {
+        break;
+      }
+      if (next.record.type === "GENERIC" && asString(next.record.source) === "MODEL") {
+        resultRows.push(next);
+      }
+    }
+
+    for (let callIdx = 0; callIdx < toolCalls.length; callIdx++) {
+      const call = asObject(toolCalls[callIdx]);
+      if (normalizeToolName(asString(call.name)) !== "AskUserQuestion") continue;
+      const resultRow = resultRows[callIdx];
+      if (!resultRow) continue;
+      const status = asString(resultRow.record.status);
+      // 尚未完成的弹窗调用不铸造
+      if (status && status !== "DONE" && status !== "ERROR") continue;
+
+      const toolInput = normalizeAskQuestionInput(asObject(call.args));
+      const content =
+        resolveTranscriptRecordField(
+          transcriptPath,
+          resultRow,
+          "content",
+          (v): v is string => typeof v === "string",
+        ) ?? "";
+      const hasError = status === "ERROR" || asString(resultRow.record.error) !== undefined;
+      const toolResponse = hasError
+        ? { answers: {} }
+        : parseAskQuestionAnswers(content, toolInput);
+      const createdAt = asString(resultRow.record.created_at) ?? "";
+      const position =
+        resultRow.stepIndex !== null
+          ? `step:${resultRow.stepIndex}`
+          : `line:${resultRow.lineIndex}`;
+      const turnKey = sha256Hex(
+        JSON.stringify({
+          source: "transcript-picker",
+          transcriptPath: resolve(transcriptPath),
+          position,
+          createdAt,
+          answersHash: sha256Hex(JSON.stringify(toolResponse)),
+        }),
+      );
+      latest = {
+        toolInput,
+        toolResponse,
+        turnKey,
+        lineIndex: resultRow.lineIndex,
+        stepIndex: resultRow.stepIndex,
+      };
+    }
+  }
+  return latest;
+}
+
+// 从 invoke_subagent 返回文本中提取子代理 conversationId
+export function extractSubagentLaunchFromText(text: string): string | null {
+  if (!text) return null;
+  const jsonStart = text.indexOf("{");
+  const jsonEnd = text.lastIndexOf("}");
+  if (jsonStart >= 0 && jsonEnd > jsonStart) {
+    try {
+      const parsed = asObject(JSON.parse(text.slice(jsonStart, jsonEnd + 1)));
+      const cid = asString(parsed.conversationId) ?? asString(parsed.conversation_id);
+      if (cid) return cid;
+    } catch {
+      // 回退正则匹配
+    }
+  }
+  const match = /"conversationId"\s*:\s*"([^"]+)"/.exec(text);
+  return match?.[1]?.trim() || null;
+}
+
+// --- Antigravity 异步子代理会话登记表（P2） ---
+const SUBAGENT_REGISTRY_TTL_MS = 2 * 60 * 60 * 1000;
+
+interface RegisteredSubagentEntry {
+  childSessionId: string;
+  parentSessionId: string;
+  agentType: string;
+  startedAtMs: number;
+}
+
+interface SubagentRegistryFile {
+  version: 1;
+  entries: RegisteredSubagentEntry[];
+}
+
+export function subagentRegistryPath(projectDir: string): string | null {
+  if (!existsSync(join(projectDir, "aidlc"))) return null;
+  return join(projectDir, "aidlc", ".aidlc-engine", "sessions", "antigravity-subagents.json");
+}
+
+function readSubagentRegistry(projectDir: string, nowMs = Date.now()): RegisteredSubagentEntry[] {
+  const path = subagentRegistryPath(projectDir);
+  if (!path || !existsSync(path)) return [];
+  try {
+    const parsed = asObject(JSON.parse(readFileSync(path, "utf-8")));
+    if (parsed.version !== 1 || !Array.isArray(parsed.entries)) return [];
+    return parsed.entries
+      .map((item) => asObject(item))
+      .filter(
+        (e) =>
+          typeof e.childSessionId === "string" &&
+          e.childSessionId.length > 0 &&
+          typeof e.parentSessionId === "string" &&
+          typeof e.agentType === "string" &&
+          typeof e.startedAtMs === "number" &&
+          Number.isFinite(e.startedAtMs) &&
+          nowMs - e.startedAtMs <= SUBAGENT_REGISTRY_TTL_MS,
+      )
+      .map((e) => ({
+        childSessionId: e.childSessionId as string,
+        parentSessionId: e.parentSessionId as string,
+        agentType: e.agentType as string,
+        startedAtMs: e.startedAtMs as number,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function writeSubagentRegistry(projectDir: string, entries: RegisteredSubagentEntry[]): void {
+  const path = subagentRegistryPath(projectDir);
+  if (!path) return;
+  try {
+    const engineDir = join(projectDir, "aidlc", ".aidlc-engine");
+    mkdirSync(engineDir, { recursive: true });
+    try {
+      writeFileSync(join(engineDir, ".gitignore"), "*\n", { flag: "wx" });
+    } catch {
+      // .gitignore 已存在
+    }
+    mkdirSync(dirname(path), { recursive: true });
+    const payload: SubagentRegistryFile = { version: 1, entries };
+    writeFileSync(path, `${JSON.stringify(payload)}\n`, "utf-8");
+  } catch {
+    // best-effort 持久化
+  }
+}
+
+function registerSubagentLaunch(
+  projectDir: string,
+  childSessionId: string,
+  parentSessionId: string,
+  agentType: string,
+): void {
+  if (!childSessionId || childSessionId === parentSessionId) return;
+  const entries = readSubagentRegistry(projectDir).filter(
+    (entry) => entry.childSessionId !== childSessionId,
+  );
+  entries.push({
+    childSessionId,
+    parentSessionId,
+    agentType: agentType || "unknown",
+    startedAtMs: Date.now(),
+  });
+  writeSubagentRegistry(projectDir, entries);
+}
+
+function isRegisteredSubagent(projectDir: string, sessionId: string | undefined): boolean {
+  if (!sessionId) return false;
+  return readSubagentRegistry(projectDir).some((entry) => entry.childSessionId === sessionId);
+}
+
+function consumeRegisteredSubagent(
+  projectDir: string,
+  sessionId: string | undefined,
+): RegisteredSubagentEntry | null {
+  if (!sessionId) return null;
+  const entries = readSubagentRegistry(projectDir);
+  const idx = entries.findIndex((entry) => entry.childSessionId === sessionId);
+  if (idx < 0) return null;
+  const found = entries[idx]!;
+  entries.splice(idx, 1);
+  writeSubagentRegistry(projectDir, entries);
+  return found;
+}
+
+// 从 transcript 中扫描所有已完成启动的 invoke_subagent 返回，补登子代理会话映射
+function syncSubagentLaunchesFromTranscript(
+  projectDir: string,
+  parentSessionId: string | undefined,
+  transcriptPath: string | null,
+): void {
+  if (!parentSessionId || !transcriptPath) return;
+  const rows = parseTranscriptRows(transcriptPath);
+  if (rows.length === 0) return;
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    if (row.record.type !== "PLANNER_RESPONSE") continue;
+    const toolCalls = resolveTranscriptRecordField(
+      transcriptPath,
+      row,
+      "tool_calls",
+      Array.isArray,
+    );
+    if (!toolCalls || toolCalls.length === 0) continue;
+
+    const resultRows: ParsedTranscriptRow[] = [];
+    for (let j = i + 1; j < rows.length; j++) {
+      const next = rows[j]!;
+      if (next.record.type === "PLANNER_RESPONSE" || next.record.type === "USER_INPUT") {
+        break;
+      }
+      if (next.record.type === "GENERIC" && asString(next.record.source) === "MODEL") {
+        resultRows.push(next);
+      }
+    }
+
+    for (let callIdx = 0; callIdx < toolCalls.length; callIdx++) {
+      const call = asObject(toolCalls[callIdx]);
+      if (asString(call.name) !== "invoke_subagent") continue;
+      const resultRow = resultRows[callIdx];
+      if (!resultRow) continue;
+      const content =
+        resolveTranscriptRecordField(
+          transcriptPath,
+          resultRow,
+          "content",
+          (v): v is string => typeof v === "string",
+        ) ?? "";
+      const childSessionId = extractSubagentLaunchFromText(content);
+      if (!childSessionId) continue;
+      const args = asObject(call.args);
+      const rawType = unwrapTranscriptArg(args.TypeName ?? args.subagent_type ?? args.agent);
+      const agentType = asString(rawType) ?? "unknown";
+      registerSubagentLaunch(projectDir, childSessionId, parentSessionId, agentType);
+    }
   }
 }
 
@@ -382,7 +886,11 @@ export function readLatestTranscriptUserInput(
   return null;
 }
 
-export type MintPayloadSource = "transcript" | "explicit" | "lastUserInput";
+export type MintPayloadSource =
+  | "transcript"
+  | "transcript-picker"
+  | "explicit"
+  | "lastUserInput";
 
 export interface MintCursor {
   version: 1;
@@ -391,9 +899,11 @@ export interface MintCursor {
   hasStepAnchor?: boolean;
   promptHash?: string;
   lastInvocationNum?: number | null;
+  pendingContext?: string;
 }
 
 export interface ResolvedMintPayload {
+  kind?: "prompt" | "picker";
   prompt: string;
   promptHash: string;
   turnKey: string | null;
@@ -402,6 +912,8 @@ export interface ResolvedMintPayload {
   hasStepAnchor: boolean;
   transcriptPath: string | null;
   shouldMint: boolean;
+  toolInput?: JsonObject;
+  toolResponse?: { answers: Record<string, string> };
 }
 
 export function resolveTranscriptPath(
@@ -473,6 +985,7 @@ function readMintCursor(cursorPath: string | null): MintCursor | null {
     const rawSource = asString(parsed.source);
     const source: MintPayloadSource | undefined =
       rawSource === "transcript" ||
+      rawSource === "transcript-picker" ||
       rawSource === "explicit" ||
       rawSource === "lastUserInput"
         ? rawSource
@@ -480,7 +993,7 @@ function readMintCursor(cursorPath: string | null): MintCursor | null {
     const hasStepAnchor =
       typeof parsed.hasStepAnchor === "boolean"
         ? parsed.hasStepAnchor
-        : source === "transcript"
+        : source === "transcript" || source === "transcript-picker"
         ? true
         : undefined;
     const promptHash = asString(parsed.promptHash);
@@ -489,6 +1002,7 @@ function readMintCursor(cursorPath: string | null): MintCursor | null {
       Number.isFinite(parsed.lastInvocationNum)
         ? parsed.lastInvocationNum
         : null;
+    const pendingContext = asString(parsed.pendingContext);
     return {
       version: 1,
       lastTurnKey: parsed.lastTurnKey,
@@ -496,6 +1010,7 @@ function readMintCursor(cursorPath: string | null): MintCursor | null {
       ...(hasStepAnchor !== undefined ? { hasStepAnchor } : {}),
       ...(promptHash ? { promptHash } : {}),
       ...(lastInvocationNum !== null ? { lastInvocationNum } : {}),
+      ...(pendingContext ? { pendingContext } : {}),
     };
   } catch {
     return null;
@@ -618,6 +1133,35 @@ export function resolveMintPayload(
 
   const tp = resolveTranscriptPath(event, env);
   const latest = tp ? readLatestTranscriptUserInput(tp) : null;
+  const latestAsk = tp ? readLatestTranscriptAskQuestion(tp) : null;
+
+  // 若 transcript 中存在比最新 USER_INPUT 更新的 ask_question 回答（同一回合内弹窗选择），
+  // 且未出现与最新 USER_INPUT 不同的新 explicitPrompt，则优先按 picker 回合铸造 HUMAN_TURN。
+  const askIsNewerThanUser =
+    latestAsk !== null &&
+    (latest === null ||
+      (latestAsk.stepIndex !== null && latest.stepIndex !== null
+        ? latestAsk.stepIndex > latest.stepIndex
+        : latestAsk.lineIndex > latest.lineIndex));
+  const hasNewerExplicitPrompt =
+    explicitPrompt.length > 0 && (!latest || explicitPrompt !== latest.prompt);
+
+  if (askIsNewerThanUser && latestAsk && !hasNewerExplicitPrompt) {
+    const serializedAnswers = JSON.stringify(latestAsk.toolResponse);
+    return {
+      kind: "picker",
+      prompt: "",
+      promptHash: sha256Hex(serializedAnswers),
+      turnKey: latestAsk.turnKey,
+      source: "transcript-picker",
+      invocationNum,
+      hasStepAnchor: true,
+      transcriptPath: tp,
+      shouldMint: true,
+      toolInput: latestAsk.toolInput,
+      toolResponse: latestAsk.toolResponse,
+    };
+  }
 
   // 优先用 transcript 最新真实用户输入锚定（step_index / lineIndex + created_at + promptHash），
   // 除非显式传入了与 transcript 不同的更新文本（transcript 尚未刷盘）。
@@ -627,6 +1171,7 @@ export function resolveMintPayload(
     (!explicitPrompt || explicitPrompt === latest.prompt)
   ) {
     return {
+      kind: "prompt",
       prompt: latest.prompt,
       promptHash: sha256Hex(latest.prompt),
       turnKey: latest.turnKey,
@@ -649,6 +1194,7 @@ export function resolveMintPayload(
       ),
     );
     return {
+      kind: "prompt",
       prompt: explicitPrompt,
       promptHash,
       turnKey,
@@ -674,6 +1220,7 @@ export function resolveMintPayload(
         ),
       );
       return {
+        kind: "prompt",
         prompt,
         promptHash,
         turnKey,
@@ -687,6 +1234,7 @@ export function resolveMintPayload(
   }
 
   return {
+    kind: "prompt",
     prompt: "",
     promptHash: "",
     turnKey: null,
@@ -696,6 +1244,22 @@ export function resolveMintPayload(
     transcriptPath: tp,
     shouldMint: false,
   };
+}
+
+// 从核心钩子 stdout 中提取 additionalContext，用于通过 PreInvocation / SessionStart 注入给模型
+function extractCoreAdditionalContext(rawStdout: string): string | undefined {
+  const trimmed = rawStdout.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = asObject(JSON.parse(trimmed));
+    const hso = asObject(parsed.hookSpecificOutput);
+    return (
+      asString(hso.additionalContext) ??
+      asString(parsed.additionalContext)
+    );
+  } catch {
+    return trimmed;
+  }
 }
 
 function injectSystemMessage(message: string): string {
@@ -840,7 +1404,16 @@ export function dispatchSubcommand(
     }
 
     case "mint": {
+      const sessionId = resolveSessionId(event);
+      // 已登记的后台子代理会话的启动 Prompt 并非人类发言，绝不铸造 HUMAN_TURN
+      if (isRegisteredSubagent(projectDir, sessionId)) {
+        return { stdout: "{}", exitCode: 0 };
+      }
+
       const resolved = resolveMintPayload(event);
+      // 顺手补登 transcript 中已落盘的 invoke_subagent 子会话映射，防止 PostToolUse 时尚未刷盘
+      syncSubagentLaunchesFromTranscript(projectDir, sessionId, resolved.transcriptPath);
+
       if (!resolved.shouldMint) {
         return { stdout: "{}", exitCode: 0 };
       }
@@ -848,15 +1421,17 @@ export function dispatchSubcommand(
       const cursorPath = mintCursorPath(projectDir, sessionKey);
       const previous = readMintCursor(cursorPath);
       if (isDuplicateMintTurn(previous, resolved)) {
-        // 同一次人类发言在工具调用返回或 Stop 续跑触发的 PreInvocation 中不重复录入；
-        // 若拿到更高 invocationNum 或升级为带步骤锚点的游标，顺带刷新元数据以支持后续新回合识别。
-        if (
+        // 若 PostToolUse 已经提前为本轮 ask_question 铸造并暂存了 additionalContext，
+        // 在紧随其后的 PreInvocation 中一次性取出并注入给模型，同时刷新元数据。
+        const pendingCtx = previous?.pendingContext;
+        const shouldRefreshMeta =
           resolved.turnKey !== null &&
-          ((resolved.hasStepAnchor && previous?.hasStepAnchor === false) ||
+          (pendingCtx !== undefined ||
+            (resolved.hasStepAnchor && previous?.hasStepAnchor === false) ||
             (resolved.invocationNum !== null &&
               (typeof previous?.lastInvocationNum !== "number" ||
-                resolved.invocationNum > previous.lastInvocationNum)))
-        ) {
+                resolved.invocationNum > previous.lastInvocationNum)));
+        if (shouldRefreshMeta && resolved.turnKey !== null) {
           writeMintCursor(projectDir, cursorPath, {
             version: 1,
             lastTurnKey: resolved.turnKey,
@@ -868,12 +1443,23 @@ export function dispatchSubcommand(
               : {}),
           });
         }
+        if (pendingCtx) {
+          return { stdout: injectSystemMessage(pendingCtx), exitCode: 0 };
+        }
         return { stdout: "{}", exitCode: 0 };
       }
-      const input = {
-        ...buildClaudeInput("UserPromptSubmit", event),
-        prompt: resolved.prompt,
-      };
+      const input =
+        resolved.kind === "picker"
+          ? {
+              ...buildClaudeInput("PostToolUse", event),
+              tool_name: "AskUserQuestion",
+              tool_input: resolved.toolInput ?? {},
+              tool_response: resolved.toolResponse ?? { answers: {} },
+            }
+          : {
+              ...buildClaudeInput("UserPromptSubmit", event),
+              prompt: resolved.prompt,
+            };
       const res = runCoreWithStderr(
         "aidlc-record-human-turn.ts",
         JSON.stringify(input),
@@ -890,6 +1476,11 @@ export function dispatchSubcommand(
             ? { lastInvocationNum: resolved.invocationNum }
             : {}),
         });
+      }
+      // P1: 将 core hook 返回的 additionalContext（如 --message <id>、stoppedReviewNote 等）回注给模型
+      const ctx = extractCoreAdditionalContext(res.stdout);
+      if (ctx) {
+        return { stdout: injectSystemMessage(ctx), exitCode: 0 };
       }
       return { stdout: "{}", exitCode: 0 };
     }
@@ -937,11 +1528,47 @@ export function dispatchSubcommand(
         }
       }
       if (inputObj.tool_name === "Task") {
-        runCoreWithStderr(
+        // P1: 消费 aidlc-deliver-stage-rules.ts 的拒绝信号与 updatedInput 规则包注入
+        const deliverRes = runCoreWithStderr(
           "aidlc-deliver-stage-rules.ts",
           serialized,
           projectDir,
         );
+        if (deliverRes.code === 2) {
+          return {
+            stdout: JSON.stringify({
+              decision: "deny",
+              reason: deliverRes.stderr.trim() || "Blocked by AI-DLC dispatch rules.",
+            }),
+            exitCode: 0,
+          };
+        }
+        const trimmed = deliverRes.stdout.trim();
+        if (trimmed) {
+          try {
+            const parsed = asObject(JSON.parse(trimmed));
+            const hso = asObject(parsed.hookSpecificOutput);
+            const updatedInput = asObject(hso.updatedInput);
+            const augmentedPrompt = asString(updatedInput.prompt);
+            const rawToolArgs = Object.keys(asObject(event.toolCall)).length > 0
+              ? asObject(asObject(event.toolCall).args)
+              : asObject(event.tool_input);
+            const originalPrompt =
+              asString(rawToolArgs.Prompt) ?? asString(rawToolArgs.prompt) ?? "";
+            if (augmentedPrompt && augmentedPrompt !== originalPrompt) {
+              const promptKey = "Prompt" in rawToolArgs ? "Prompt" : "prompt";
+              return {
+                stdout: JSON.stringify({
+                  decision: "allow",
+                  overwrite: { [promptKey]: augmentedPrompt },
+                }),
+                exitCode: 0,
+              };
+            }
+          } catch {
+            // 忽略非 JSON 输出，放行原调用
+          }
+        }
       }
       return {
         stdout: JSON.stringify({ decision: "allow" }),
@@ -963,14 +1590,129 @@ export function dispatchSubcommand(
           serialized,
           projectDir,
         );
-      } else if (inputObj.tool_name === "Task") {
+      } else if (inputObj.tool_name === "AskUserQuestion") {
+        // P0: 若宿主在 PostToolUse 显式提供了 toolResult 或 transcript 已落盘本次 ask_question 回答，
+        // 立刻转发给 aidlc-record-human-turn.ts 铸造 HUMAN_TURN，并将 additionalContext 暂存至游标供
+        // 紧随其后的 PreInvocation 注入；若结果尚未落盘，则由随后的 PreInvocation 统一补齐。
+        const tp = resolveTranscriptPath(event);
         const toolInput = asObject(inputObj.tool_input);
+        const rawExplicitResult =
+          event.toolResult !== undefined
+            ? event.toolResult
+            : event.tool_output !== undefined
+            ? event.tool_output
+            : undefined;
+        let pickerTurnKey: string | null = null;
+        let pickerToolInput: JsonObject = toolInput;
+        let pickerResponse: { answers: Record<string, string> } | null = null;
+
+        if (rawExplicitResult !== undefined) {
+          const hasError = asString(event.error) !== undefined;
+          pickerResponse = hasError
+            ? { answers: {} }
+            : parseAskQuestionAnswers(rawExplicitResult, toolInput);
+          const stepIdx =
+            typeof event.stepIdx === "number" && Number.isInteger(event.stepIdx)
+              ? event.stepIdx
+              : null;
+          const callId = asString(asObject(event.toolCall).id) ?? "";
+          pickerTurnKey = sha256Hex(
+            JSON.stringify({
+              source: "post-tool-picker",
+              stepIdx,
+              callId,
+              answersHash: sha256Hex(JSON.stringify(pickerResponse)),
+            }),
+          );
+        } else if (tp) {
+          const latestAsk = readLatestTranscriptAskQuestion(tp);
+          const stepIdx =
+            typeof event.stepIdx === "number" && Number.isInteger(event.stepIdx)
+              ? event.stepIdx
+              : null;
+          if (
+            latestAsk &&
+            (stepIdx === null ||
+              latestAsk.stepIndex === null ||
+              latestAsk.stepIndex >= stepIdx)
+          ) {
+            pickerTurnKey = latestAsk.turnKey;
+            pickerToolInput = latestAsk.toolInput;
+            pickerResponse = latestAsk.toolResponse;
+          }
+        }
+
+        if (pickerResponse !== null && pickerTurnKey !== null) {
+          const sessionKey = resolveMintSessionKey(event, tp);
+          const cursorPath = mintCursorPath(projectDir, sessionKey);
+          const previous = readMintCursor(cursorPath);
+          if (previous?.lastTurnKey !== pickerTurnKey) {
+            const turnRes = runCoreWithStderr(
+              "aidlc-record-human-turn.ts",
+              JSON.stringify({
+                ...inputObj,
+                tool_name: "AskUserQuestion",
+                tool_input: pickerToolInput,
+                tool_response: pickerResponse,
+              }),
+              projectDir,
+            );
+            if (turnRes.code === 0) {
+              const ctx = extractCoreAdditionalContext(turnRes.stdout);
+              writeMintCursor(projectDir, cursorPath, {
+                version: 1,
+                lastTurnKey: pickerTurnKey,
+                source: "transcript-picker",
+                hasStepAnchor: true,
+                promptHash: sha256Hex(JSON.stringify(pickerResponse)),
+                ...(ctx ? { pendingContext: ctx } : {}),
+              });
+            }
+          }
+        }
+      } else if (inputObj.tool_name === "Task") {
+        // P2: Antigravity 的 invoke_subagent 为异步后台启动，PostToolUse 返回时子代理才刚启动，
+        // 不能立即上报 SubagentStop；改为登记子代理会话映射，待子代理自身 Stop 时再上报真实完成。
+        const rawToolName =
+          asString(asObject(event.toolCall).name) ?? asString(event.tool_name);
+        const toolInput = asObject(inputObj.tool_input);
+        const isAsyncSubagent =
+          rawToolName === "invoke_subagent" || toolInput.run_in_background === true;
         const sub = asString(toolInput.subagent_type);
-        const fwd = JSON.stringify({
-          hook_event_name: "SubagentStop",
-          ...(sub ? { agent_type: sub } : {}),
-        });
-        runCoreWithStderr("aidlc-log-subagent.ts", fwd, projectDir);
+        const parentSessionId = resolveSessionId(event);
+
+        if (isAsyncSubagent) {
+          const rawResultText =
+            typeof event.toolResult === "string"
+              ? event.toolResult
+              : typeof event.tool_output === "string"
+              ? event.tool_output
+              : event.toolResult !== undefined
+              ? JSON.stringify(event.toolResult)
+              : event.tool_output !== undefined
+              ? JSON.stringify(event.tool_output)
+              : "";
+          const childSessionId = extractSubagentLaunchFromText(rawResultText);
+          if (childSessionId && parentSessionId) {
+            registerSubagentLaunch(
+              projectDir,
+              childSessionId,
+              parentSessionId,
+              sub ?? "unknown",
+            );
+          } else {
+            const tp = resolveTranscriptPath(event);
+            syncSubagentLaunchesFromTranscript(projectDir, parentSessionId, tp);
+          }
+        } else {
+          // 兼容非异步的同步 Task 调用
+          const fwd = JSON.stringify({
+            hook_event_name: "SubagentStop",
+            ...(parentSessionId ? { session_id: parentSessionId } : {}),
+            ...(sub ? { agent_type: sub } : {}),
+          });
+          runCoreWithStderr("aidlc-log-subagent.ts", fwd, projectDir);
+        }
       }
       return { stdout: "{}", exitCode: 0 };
     }
@@ -998,6 +1740,26 @@ export function dispatchSubcommand(
     }
 
     case "stop": {
+      // P2: 若当前 Stop 来自已登记的异步子代理会话，上报真实的 SubagentStop 清理 in-flight 账本
+      // 并写入 SUBAGENT_COMPLETED，随后直接放行，不触发主会话的 continue-workflow 续跑。
+      const sessionId = resolveSessionId(event);
+      const subagentEntry = consumeRegisteredSubagent(projectDir, sessionId);
+      if (subagentEntry) {
+        const fwd = JSON.stringify({
+          hook_event_name: "SubagentStop",
+          ...(subagentEntry.parentSessionId
+            ? { session_id: subagentEntry.parentSessionId }
+            : {}),
+          agent_type: subagentEntry.agentType,
+          agent_id: subagentEntry.childSessionId,
+        });
+        runCoreWithStderr("aidlc-log-subagent.ts", fwd, projectDir);
+        return {
+          stdout: JSON.stringify({ decision: "allow" }),
+          exitCode: 0,
+        };
+      }
+
       const inputObj = buildClaudeInput("Stop", event);
       const res = runCoreWithStderr(
         "aidlc-continue-workflow.ts",
